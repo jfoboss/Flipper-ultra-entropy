@@ -12,6 +12,7 @@
 #include "../core/health.h"
 #include "../core/esp_proto.h"
 #include "../core/hmac_drbg.h"
+#include "../core/picks.h"
 #include "../core/pool.h"
 #include "../core/selftest.h"
 #include "../core/sha256.h"
@@ -906,6 +907,120 @@ static void test_esp_link(void) {
     CHECK(esp_link_poll(&l, now + ESP_HELLO_WAIT_MS) == EspActHello);
 }
 
+static double sqrt_approx(double x) {
+    double r = x > 1 ? x : 1;
+    for(int i = 0; i < 40; i++) r = 0.5 * (r + x / r);
+    return r;
+}
+
+/* ---- Screen outputs ------------------------------------------------------------ */
+
+typedef struct {
+    const uint8_t* data;
+    size_t len;
+    size_t pos;
+    bool random; /* past the data: test PRNG, or run dry */
+} FillCtx;
+
+static size_t test_fill(void* ctx, uint8_t* buf, size_t len) {
+    FillCtx* f = ctx;
+    size_t n = 0;
+    while(n < len && f->pos < f->len) buf[n++] = f->data[f->pos++];
+    while(n < len && f->random) buf[n++] = (uint8_t)test_rand32();
+    return n;
+}
+
+static void test_picks(void) {
+    /* Encodings against RFC 4648 test vectors, via a fixed byte source */
+    uint8_t raw[32];
+    for(int i = 0; i < 32; i++) raw[i] = (uint8_t)i;
+    char out[80];
+    key_encode(KeyHex128, raw, out);
+    CHECK(strcmp(out, "000102030405060708090a0b0c0d0e0f") == 0);
+    key_encode(KeyHex256, raw, out);
+    CHECK(strlen(out) == key_text_len(KeyHex256));
+    key_encode(KeyBase64_256, raw, out);
+    CHECK(strcmp(out, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=") == 0);
+    CHECK(strlen(out) == key_text_len(KeyBase64_256));
+    key_encode(KeyBase32_256, raw, out);
+    CHECK(strcmp(out, "AAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPQ") == 0);
+    CHECK(strlen(out) == key_text_len(KeyBase32_256));
+    CHECK(strcmp(key_format_name(KeyBase32_256), "256 Base32") == 0);
+
+    /* pick_key takes exactly the key's bytes from the source */
+    FillCtx fc = {.data = raw, .len = 32};
+    PickSource src;
+    pick_source_init(&src, test_fill, &fc);
+    CHECK(pick_key(&src, KeyHex128, out, sizeof(out)));
+    CHECK(strcmp(out, "000102030405060708090a0b0c0d0e0f") == 0);
+    CHECK(src.bytes_used == 16);
+    CHECK(!pick_key(&src, KeyHex128, out, 10)); /* buffer too small */
+
+    /* Dry source: the pick fails */
+    FillCtx dry = {.data = raw, .len = 3};
+    pick_source_init(&src, test_fill, &dry);
+    CHECK(!pick_key(&src, KeyHex256, out, sizeof(out)));
+    pick_source_init(&src, test_fill, &dry);
+    dry.pos = 3;
+    uint32_t v;
+    CHECK(!pick_uniform(&src, 6, &v));
+    CHECK(pick_uniform(&src, 1, &v) && v == 0);
+
+    /* Rejection: for range 6 the sampler takes 3 bits; 0b110 and 0b111 are
+     * rejected. Byte 0b11011101: 110 reject, 111 reject, then "01" + next */
+    const uint8_t rej[] = {0xDD, 0x00};
+    FillCtx rc = {.data = rej, .len = 2};
+    pick_source_init(&src, test_fill, &rc);
+    CHECK(pick_uniform(&src, 6, &v) && v == 2); /* bits 0,1,0 */
+
+    /* Uniformity: chi-square of 600000 die rolls (D6, D100) and passwords */
+    FillCtx rnd = {.random = true};
+    pick_source_init(&src, test_fill, &rnd);
+    const uint32_t ranges[] = {2, 6, 10, 100, 94, 7776};
+    for(size_t r = 0; r < sizeof(ranges) / sizeof(ranges[0]); r++) {
+        const uint32_t k = ranges[r];
+        static uint32_t hist[7776];
+        memset(hist, 0, sizeof(hist));
+        const uint32_t n = k > 100 ? 7776u * 60u : 600000u;
+        for(uint32_t i = 0; i < n; i++) {
+            CHECK(pick_uniform(&src, k, &v));
+            if(v < k) hist[v]++;
+        }
+        double chi2 = 0, e = (double)n / k;
+        for(uint32_t i = 0; i < k; i++) chi2 += (hist[i] - e) * (hist[i] - e) / e;
+        /* mean k-1, sd sqrt(2(k-1)); allow 5 sd */
+        const double lim = (k - 1) + 5.0 * sqrt_approx(2.0 * (k - 1));
+        printf("  pick range %lu: chi2 = %.1f (limit %.1f)\n", (unsigned long)k, chi2, lim);
+        CHECK(chi2 < lim);
+    }
+
+    /* Passwords: length, printable alphabet, no space */
+    CHECK(pick_password(&src, 32, out, sizeof(out)));
+    CHECK(strlen(out) == 32);
+    for(int i = 0; i < 32; i++) CHECK(out[i] >= '!' && out[i] <= '~');
+    CHECK(!pick_password(&src, 33, out, sizeof(out)));
+    CHECK(!pick_password(&src, 20, out, 20));
+
+    /* Strength in tenths of a bit */
+    CHECK(pick_strength_decibits(2, 1) == 10);
+    CHECK(pick_strength_decibits(6, 1) == 26); /* 2.585 */
+    CHECK(pick_strength_decibits(7776, 6) == 775); /* 77.55 */
+    CHECK(pick_strength_decibits(94, 16) == 1049); /* 104.87 */
+    CHECK(pick_strength_decibits(1, 5) == 0);
+    CHECK(pick_strength_decibits(256, 32) == 2560);
+
+    /* Word list lines */
+    char w[25];
+    CHECK(diceware_parse_line("11111\tabacus\r\n", w, sizeof(w)) && strcmp(w, "abacus") == 0);
+    CHECK(diceware_parse_line("zebra", w, sizeof(w)) && strcmp(w, "zebra") == 0);
+    CHECK(diceware_parse_line("  ёлка  ", w, sizeof(w)) && strcmp(w, "ёлка") == 0);
+    CHECK(diceware_parse_line("66666 zoom\n", w, sizeof(w)) && strcmp(w, "zoom") == 0);
+    CHECK(!diceware_parse_line("12345\t\n", w, sizeof(w)));
+    CHECK(!diceware_parse_line("", w, sizeof(w)));
+    CHECK(!diceware_parse_line("averyveryverylongwordthatdoesnotfit", w, 10));
+    CHECK(DICE_COUNT == 8 && dice_sides[7] == 100);
+}
+
 int main(void) {
     test_sha256();
     test_hmac();
@@ -918,6 +1033,7 @@ int main(void) {
     test_geiger();
     test_esp_proto();
     test_esp_link();
+    test_picks();
     test_generator();
     test_pipeline_stats();
     CHECK(selftest_run() == SelftestOk);

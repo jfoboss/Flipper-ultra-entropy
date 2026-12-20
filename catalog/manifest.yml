@@ -1,0 +1,18 @@
+# Copy to applications/Tools/ultra_entropy/manifest.yml in a fork of
+# https://github.com/flipperdevices/flipper-application-catalog
+# Steps: docs/CATALOG.md
+sourcecode:
+  type: git
+  location:
+    origin: https://github.com/jfoboss/flipper-ultra-entropy.git
+    commit_sha: FULL_COMMIT_SHA
+description: "@./docs/README.md"
+changelog: "@./docs/changelog.md"
+screenshots:
+  - screenshots/main.png
+  - screenshots/usb_stream.png
+  - screenshots/key.png
+  - screenshots/password.png
+  - screenshots/diceware.png
+  - screenshots/dice.png
+  - screenshots/wifi_board.png
