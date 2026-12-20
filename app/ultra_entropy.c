@@ -36,7 +36,7 @@
 #define TAG "UltraEntropy"
 
 #define SETTINGS_PATH  APP_DATA_PATH("settings.bin")
-#define SETTINGS_MAGIC 0x55E5u
+#define SETTINGS_MAGIC 0x55E6u
 
 /* Diceware: the user's own list wins over the bundled EFF list */
 #define WORDLIST_USER  APP_DATA_PATH("wordlist.txt")
@@ -55,6 +55,10 @@ _Static_assert(
 #define DRBG_RESEED_BYTES  (64u * 1024u) /* harvest a fresh block this often */
 #define PRIME_WORDS        64u
 #define DUMP_WAIT_MS       2u /* raw dump of a source fed by interrupts */
+#define GAMMA_BATCH        16u /* gamma records made per loop turn */
+_Static_assert(
+    GAMMA_BATCH * (KPIM_SEGMENT_BYTES + KPIM_RECORD_BYTES) <= SD_CHUNK,
+    "a gamma batch must fit the chunk buffer");
 
 /* ---- Worker flags ---------------------------------------------------------- */
 
@@ -129,6 +133,7 @@ static void settings_load(Settings* s) {
     s->pw_len = 1; /* 16 */
     s->dw_words = 2; /* 6 */
     s->die = 2; /* D6 */
+    s->gamma_keys = 1; /* 100 keys, 200 records */
     Storage* storage = furi_record_open(RECORD_STORAGE);
     File* file = storage_file_alloc(storage);
     if(storage_file_open(file, SETTINGS_PATH, FSAM_READ, FSOM_OPEN_EXISTING) &&
@@ -137,7 +142,8 @@ static void settings_load(Settings* s) {
        tmp.dump_src < SrcCount && tmp.geiger < GeigerModeCount && tmp.clicks <= 1 &&
        tmp.esp < BoardModeCount && tmp.esp_noise < EspModeCount &&
        tmp.key_fmt < KeyFormatCount && tmp.pw_len < PASSWORD_LENGTHS &&
-       tmp.dw_words < DICEWARE_COUNTS && tmp.die < DICE_COUNT) {
+       tmp.dw_words < DICEWARE_COUNTS && tmp.die < DICE_COUNT &&
+       tmp.gamma_keys < KPIM_COUNTS) {
         *s = tmp;
     }
     storage_file_close(file);
@@ -366,6 +372,49 @@ static bool dump_flush(App* app, SdOut* sd, uint64_t* done, uint64_t target) {
     return ok;
 }
 
+/* One turn of a CryptoPro gamma set: open the set once the generator has
+ * made its number, then write up to GAMMA_BATCH records. Always TRNG: the
+ * gamma seeds CryptoPro's own generator. Returns the new run state. */
+static RunState gamma_step(App* app, GammaOut** g, uint64_t* done, uint64_t target) {
+    uint32_t now = now_ms();
+    if(!*g) {
+        uint8_t raw[KPIM_SET_RAW_BYTES];
+        char set[KPIM_SET_CHARS + 1u];
+        char name[40];
+        if(produce(app, GenModeTrng, raw, sizeof(raw), now) < sizeof(raw)) {
+            ue_memzero(raw, sizeof(raw));
+            return RunNoEntropy;
+        }
+        kpim_set_name(raw, set);
+        ue_memzero(raw, sizeof(raw));
+        *g = gamma_out_open(set, name, sizeof(name));
+        furi_mutex_acquire(app->mutex, FuriWaitForever);
+        strlcpy(app->stats.file_name, *g ? name : "", sizeof(app->stats.file_name));
+        furi_mutex_release(app->mutex);
+        if(!*g) return RunError;
+    }
+    uint64_t want = (target - *done) / KPIM_RECORD_BYTES;
+    if(want > GAMMA_BATCH) want = GAMMA_BATCH;
+    /* Segments at the end of the chunk, records from its start */
+    uint8_t* seg = app->chunk + SD_CHUNK - GAMMA_BATCH * KPIM_SEGMENT_BYTES;
+    const size_t n = produce(app, GenModeTrng, seg, (size_t)want * KPIM_SEGMENT_BYTES, now);
+    const size_t recs = n / KPIM_SEGMENT_BYTES; /* a short read drops the tail */
+    for(size_t i = 0; i < recs; i++) {
+        kpim_record(seg + i * KPIM_SEGMENT_BYTES, app->chunk + i * KPIM_RECORD_BYTES);
+    }
+    RunState run = RunActive;
+    if(recs == 0) {
+        run = RunNoEntropy;
+    } else if(!gamma_out_write(*g, app->chunk, recs * KPIM_RECORD_BYTES)) {
+        run = RunError;
+    } else {
+        *done += recs * KPIM_RECORD_BYTES;
+        src_jitter_event(&app->sources, &app->pool, now_ms());
+    }
+    ue_memzero(app->chunk, sizeof(app->chunk));
+    return run;
+}
+
 /* A short tick on the speaker, as in Atomic Oracle. TIM16 drives the
  * speaker; S7 uses TIM17, so they do not collide. */
 static void play_click(void) {
@@ -409,6 +458,7 @@ static int32_t worker_thread(void* context) {
 
     UsbOut* usb = NULL;
     SdOut* sd = NULL;
+    GammaOut* gamma = NULL;
     bool active = false;
     bool dumping = false;
     RunState run = RunIdle;
@@ -421,7 +471,7 @@ static int32_t worker_thread(void* context) {
     for(;;) {
         /* Spin only while there is output work that can make progress. */
         const bool usb_can_send = active && usb && usb_out_host_ready(usb) && !usb_out_busy(usb);
-        const bool sd_working = active && sd && !dumping;
+        const bool sd_working = active && ((sd && !dumping) || out == OutGamma);
         const bool starved = run == RunNoEntropy;
         uint32_t timeout = ((usb_can_send || sd_working) && !starved) ? 0 : IDLE_WAIT_MS;
         if(active && dumping) {
@@ -446,8 +496,10 @@ static int32_t worker_thread(void* context) {
         if(flags & WkStopOutput) {
             if(usb) usb_out_free(usb);
             if(sd) sd_out_close(sd);
+            if(gamma) gamma_out_close(gamma, false); /* unfinished: removed */
             usb = NULL;
             sd = NULL;
+            gamma = NULL;
             active = false;
             dumping = false;
             sources_tap_stop(&app->sources);
@@ -455,7 +507,7 @@ static int32_t worker_thread(void* context) {
             if(run != RunDone && run != RunError) run = RunIdle;
         }
 
-        if((flags & WkStartOutput) && !usb && !sd) {
+        if((flags & WkStartOutput) && !usb && !sd && !(active && out == OutGamma)) {
             furi_mutex_acquire(app->mutex, FuriWaitForever);
             out = (OutChoice)app->settings.out;
             mode = (GenMode)app->settings.mode;
@@ -473,6 +525,13 @@ static int32_t worker_thread(void* context) {
                 furi_mutex_release(app->mutex);
                 run = make_screen_output(app, out, &set);
                 out_target = 0;
+            } else if(out == OutGamma) {
+                furi_mutex_acquire(app->mutex, FuriWaitForever);
+                const uint32_t keys = kpim_key_counts[app->settings.gamma_keys % KPIM_COUNTS];
+                furi_mutex_release(app->mutex);
+                out_target = (uint64_t)kpim_records_for_keys(keys) * KPIM_RECORD_BYTES;
+                active = true;
+                run = RunActive; /* the set opens on the first turn */
             } else if(out == OutUsb) {
                 usb = usb_out_alloc(&notify);
                 out_target = 0;
@@ -524,6 +583,14 @@ static int32_t worker_thread(void* context) {
                 }
                 ue_memzero(pkt, sizeof(pkt));
             }
+        } else if(active && out == OutGamma) {
+            run = gamma_step(app, &gamma, &out_bytes, out_target);
+            if(out_bytes >= out_target || run == RunError) {
+                if(gamma) gamma_out_close(gamma, run != RunError);
+                gamma = NULL;
+                active = false;
+                if(run != RunError) run = RunDone;
+            }
         } else if(active && sd && dumping) {
             if(dump_src == SrcRng) src_rng_harvest(&app->sources, &app->pool, PRIME_WORDS, now);
             if(!dump_flush(app, sd, &out_bytes, out_target)) run = RunError;
@@ -556,7 +623,8 @@ static int32_t worker_thread(void* context) {
                 if(run != RunError) run = RunDone;
             }
         }
-        if(!pool_ready(&app->pool) && !(active && (usb || (sd && !dumping)))) {
+        if(!pool_ready(&app->pool) &&
+           !(active && (usb || (sd && !dumping) || out == OutGamma))) {
             /* Idle: keep one block primed so output starts at once. */
             src_rng_harvest(&app->sources, &app->pool, PRIME_WORDS, now);
         }
@@ -569,6 +637,7 @@ static int32_t worker_thread(void* context) {
 
     if(usb) usb_out_free(usb);
     if(sd) sd_out_close(sd);
+    if(gamma) gamma_out_close(gamma, false);
     sources_tap_stop(&app->sources);
     sources_hw_stop(&app->sources, &app->pool, now_ms());
     generator_wipe(&app->gen);
@@ -702,6 +771,9 @@ static bool handle_input(App* app, const InputEvent* in) {
                     (uint8_t)((set->dw_words + (right ? 1u : DICEWARE_COUNTS - 1u)) % DICEWARE_COUNTS);
             } else if(set->out == OutDice) {
                 set->die = (uint8_t)((set->die + (right ? 1u : DICE_COUNT - 1u)) % DICE_COUNT);
+            } else if(set->out == OutGamma) {
+                set->gamma_keys =
+                    (uint8_t)((set->gamma_keys + (right ? 1u : KPIM_COUNTS - 1u)) % KPIM_COUNTS);
             } else if(set->out == OutYesNo) {
                 /* nothing to set */
             } else {

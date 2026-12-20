@@ -12,6 +12,7 @@
 #include "../core/health.h"
 #include "../core/esp_proto.h"
 #include "../core/hmac_drbg.h"
+#include "../core/kpim.h"
 #include "../core/picks.h"
 #include "../core/pool.h"
 #include "../core/selftest.h"
@@ -1021,6 +1022,30 @@ static void test_picks(void) {
     CHECK(DICE_COUNT == 8 && dice_sides[7] == 100);
 }
 
+static void test_kpim(void) {
+    /* CRC-32 check value and a record checked with Python's zlib.crc32 */
+    CHECK(kpim_crc32((const uint8_t*)"123456789", 9) == 0xCBF43926u);
+    CHECK(kpim_crc32(NULL, 0) == 0);
+    uint8_t seg[KPIM_SEGMENT_BYTES], rec[KPIM_RECORD_BYTES];
+    for(int i = 0; i < 32; i++) seg[i] = (uint8_t)i;
+    kpim_record(seg, rec);
+    CHECK(memcmp(rec, seg, 32) == 0);
+    CHECK(rec[32] == 0x8a && rec[33] == 0x7e && rec[34] == 0x26 && rec[35] == 0x91);
+    CHECK(kpim_record_valid(rec));
+    for(int i = 0; i < 36; i++) {
+        uint8_t bad[KPIM_RECORD_BYTES];
+        memcpy(bad, rec, sizeof(bad));
+        bad[i] ^= 0x01;
+        CHECK(!kpim_record_valid(bad));
+    }
+    const uint8_t raw[4] = {0xdc, 0x49, 0x3e, 0x0b};
+    char name[KPIM_SET_CHARS + 1];
+    kpim_set_name(raw, name);
+    CHECK(strcmp(name, "dc493e0b") == 0);
+    CHECK(kpim_records_for_keys(100) == 200);
+    CHECK(kpim_key_counts[0] == 10 && kpim_key_counts[KPIM_COUNTS - 1] == 1000);
+}
+
 int main(void) {
     test_sha256();
     test_hmac();
@@ -1034,6 +1059,7 @@ int main(void) {
     test_esp_proto();
     test_esp_link();
     test_picks();
+    test_kpim();
     test_generator();
     test_pipeline_stats();
     CHECK(selftest_run() == SelftestOk);

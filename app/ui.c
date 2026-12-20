@@ -8,8 +8,8 @@
 #include <string.h>
 
 static const char* const out_names[OutCount] =
-    {"USB stream", "SD 1 MB", "SD 16 MB", "SD 128 MB", "Raw dump", "Key", "Password", "Diceware", "Dice", "Yes / No"};
-static const uint32_t out_sd_mb[OutCount] = {0, 1, 16, 128, 0, 0, 0, 0, 0, 0};
+    {"USB stream", "SD 1 MB", "SD 16 MB", "SD 128 MB", "Raw dump", "CryptoPro gamma", "Key", "Password", "Diceware", "Dice", "Yes / No"};
+static const uint32_t out_sd_mb[OutCount] = {0, 1, 16, 128, 0, 0, 0, 0, 0, 0, 0};
 static const char* const src_names[SrcCount] = {"RNG", "Jitter", "Sub-GHz", "RSSI", "ADC", "IR", "Geiger", "ESP32 RNG", "Wi-Fi"};
 
 uint32_t out_choice_sd_mb(OutChoice out) {
@@ -140,6 +140,11 @@ static void row_text(const Settings* set, SettingsRow row, const char** label, c
         if(set->out == OutRaw) {
             *label = "Source";
             *value = set->dump_src < SrcCount ? src_names[set->dump_src] : "?";
+        } else if(set->out == OutGamma) {
+            static char keys_text[16];
+            snprintf(keys_text, sizeof(keys_text), "%u", kpim_key_counts[set->gamma_keys % KPIM_COUNTS]);
+            *label = "Keys";
+            *value = keys_text;
         } else if(set->out == OutKey) {
             *label = "Format";
             *value = key_format_name((KeyFormat)set->key_fmt);
@@ -296,7 +301,8 @@ void ui_draw(Canvas* canvas, const UiModel* m) {
         (unsigned long)(st->pool_credit_mbits / 1000u),
         (unsigned long)(POOL_BLOCK_MBITS / 1000u));
     canvas_draw_str(canvas, 0, 8, line);
-    if(set->mode == GenModeDrbg && set->out != OutRaw && !st->drbg_seeded) {
+    if(set->mode == GenModeDrbg && set->out != OutRaw && set->out != OutGamma &&
+       !st->drbg_seeded) {
         snprintf(a, sizeof(a), "unseeded");
     } else {
         fmt_rate(a, sizeof(a), m->credit_rate, "b");
@@ -341,6 +347,10 @@ void ui_draw(Canvas* canvas, const UiModel* m) {
     const char* text = run_text(st->run);
     if(st->run == RunError && strcmp(st->result, RESULT_ERR_NO_LIST) == 0) text = "No word list";
     if(st->run == RunIdle && out_choice_screen((OutChoice)set->out)) text = "OK: show";
+    if(st->run == RunDone && st->out == OutGamma && st->file_name[0]) {
+        snprintf(line, sizeof(line), "Done: %s", st->file_name);
+        text = line;
+    }
     const bool idle = st->run == RunIdle || st->run == RunDone || st->run == RunError;
     if(idle && (m->row == RowWifi || m->row == RowWifiNoise)) {
         const EspInfo* e = &st->esp;

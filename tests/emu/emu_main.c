@@ -271,6 +271,30 @@ int main(int argc, char** argv) {
     strcpy(m.stats.result, RESULT_ERR_NO_LIST);
     shot(&m, "28_no_word_list");
 
-    printf("28 screens\n");
+    m = base();
+    m.settings.out = OutGamma;
+    m.settings.gamma_keys = 1;
+    m.row = RowMode;
+    shot(&m, "29_gamma_idle");
+
+    m = base();
+    m.settings.out = OutGamma;
+    m.settings.gamma_keys = 4;
+    m.stats.out = OutGamma;
+    m.stats.run = RunActive;
+    m.stats.out_target = 2000u * 36u;
+    m.stats.out_bytes = 740u * 36u;
+    m.out_rate = 5400;
+    strcpy(m.stats.file_name, "gamma_1a2b3c4d");
+    shot(&m, "30_gamma_running");
+
+    m = base();
+    m.settings.out = OutGamma;
+    m.stats.out = OutGamma;
+    m.stats.run = RunDone;
+    strcpy(m.stats.file_name, "gamma_1a2b3c4d");
+    shot(&m, "31_gamma_done");
+
+    printf("31 screens\n");
     return 0;
 }

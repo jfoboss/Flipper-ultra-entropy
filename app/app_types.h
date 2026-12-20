@@ -8,6 +8,7 @@
 
 #include "../core/generator.h"
 #include "../core/health.h"
+#include "../core/kpim.h"
 #include "../core/picks.h"
 #include "../core/pool.h"
 #include "../core/selftest.h"
@@ -24,6 +25,7 @@ typedef enum {
     OutSd16M,
     OutSd128M,
     OutRaw, /* raw samples of one source to the SD card */
+    OutGamma, /* CryptoPro CSP external gamma set on the SD card */
     /* On the screen */
     OutKey,
     OutPassword,
@@ -61,6 +63,7 @@ typedef struct {
     uint8_t pw_len; /* index into password_lengths */
     uint8_t dw_words; /* index into diceware_word_counts */
     uint8_t die; /* index into dice_sides */
+    uint8_t gamma_keys; /* index into kpim_key_counts */
 } Settings;
 
 

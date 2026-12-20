@@ -9,8 +9,8 @@ App(
     fap_icon="ultra_entropy.png",
     fap_file_assets="files",  # EFF large word list for diceware
     fap_category="Tools",
-    fap_version="0.5",
+    fap_version="0.6",
     fap_author="jfoboss",
     fap_weburl="https://github.com/jfoboss/flipper-ultra-entropy",
-    fap_description="Hardware entropy generator: STM32 RNG, radio and ADC noise, optional Geiger and Wi-Fi boards, SP 800-90B health tests. Random bytes to USB or SD card; keys, passwords, diceware, dice and yes/no on screen.",
+    fap_description="Hardware entropy generator: STM32 RNG, radio and ADC noise, optional Geiger and Wi-Fi boards, SP 800-90B health tests. Random bytes to USB or SD card, CryptoPro CSP external gamma; keys, passwords, diceware, dice and yes/no on screen.",
 )

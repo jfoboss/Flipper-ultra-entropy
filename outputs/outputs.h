@@ -53,3 +53,17 @@ typedef struct SdOut SdOut;
 SdOut* sd_out_open(const char* prefix, char* name_out, size_t name_len);
 bool sd_out_write(SdOut* sd, const uint8_t* data, size_t len);
 void sd_out_close(SdOut* sd);
+
+/* ---- CryptoPro external gamma ---------------------------------------------
+ * Creates /ext/apps_data/ultra_entropy/gamma_<set>/ with kpim (the set
+ * number), db1/kis_1 and db2/kis_1. Every write goes to both files. The
+ * directory name (without the parent) is copied to name_out. NULL on error
+ * or if the directory already exists. */
+
+typedef struct GammaOut GammaOut;
+
+GammaOut* gamma_out_open(const char* set, char* name_out, size_t name_len);
+bool gamma_out_write(GammaOut* g, const uint8_t* data, size_t len);
+/* keep = false removes the whole directory: an unfinished set is not left
+ * on the card. */
+void gamma_out_close(GammaOut* g, bool keep);
