@@ -25,6 +25,7 @@ void hw_drain(Sources* s, Pool* pool, SourceId id, FuriStreamBuffer* buf, uint32
 
 static void apply(Sources* s, Pool* pool, SourcesHw* hw, const HwConfig* cfg, uint32_t now) {
     if(cfg->geiger != hw->geiger.mode) geiger_hw_config(s, hw, pool, cfg->geiger, now);
+    esp_hw_config(s, hw, pool, cfg->esp, cfg->esp_noise, now);
 
     const RadioFreq f = cfg->radio;
     const bool ir_on = cfg->ir_on;
@@ -54,6 +55,7 @@ void sources_hw_start(Sources* s, Pool* pool, const HwConfig* cfg, uint32_t now_
     hw->subghz_buf = furi_stream_buffer_alloc(HW_ISR_BUFFER_BYTES, sizeof(uint32_t));
     hw->ir_buf = furi_stream_buffer_alloc(HW_ISR_BUFFER_BYTES / 4u, sizeof(uint32_t));
     hw->geiger_buf = furi_stream_buffer_alloc(HW_ISR_BUFFER_BYTES / 8u, sizeof(uint64_t));
+    esp_hw_init(hw);
 
     adc_hw_start(hw);
     sources_set_active(s, pool, SrcAdc, true, now_ms);
@@ -64,6 +66,9 @@ void sources_hw_start(Sources* s, Pool* pool, const HwConfig* cfg, uint32_t now_
 
     /* Geiger detection starts now; generation does not wait for it. */
     geiger_hw_config(s, hw, pool, cfg->geiger, now_ms);
+    /* The Wi-Fi board is probed from the first poll, likewise in the background. */
+    esp_link_init(&hw->esp, cfg->esp, now_ms);
+    hw->esp_noise = cfg->esp_noise;
     apply(s, pool, hw, cfg, now_ms);
 }
 
@@ -94,9 +99,28 @@ uint32_t sources_hw_geiger_cpm(const Sources* s, uint32_t now_ms) {
     return hw ? geiger_cpm(&hw->geiger, now_ms) : 0;
 }
 
+void sources_hw_esp_retry(Sources* s, Pool* pool, uint32_t now_ms) {
+    SourcesHw* hw = s->hw;
+    if(!hw) return;
+    esp_hw_retry(s, hw, pool, now_ms);
+}
+
+void sources_hw_esp_info(const Sources* s, EspInfo* out) {
+    memset(out, 0, sizeof(*out));
+    const SourcesHw* hw = s->hw;
+    if(!hw) return;
+    out->state = hw->esp.state;
+    out->hello = hw->esp_hello;
+    out->status = hw->esp_status;
+    out->rng_frames = hw->esp_rng_frames;
+    out->rng_gated = hw->esp_rng_gated;
+    out->bad_frames = hw->parser.bad_crc + hw->parser.bad_len;
+}
+
 void sources_hw_stop(Sources* s, Pool* pool, uint32_t now_ms) {
     SourcesHw* hw = s->hw;
     if(!hw) return;
+    esp_hw_stop(hw);
     geiger_hw_stop(hw);
     ir_hw_stop(hw);
     subghz_hw_radio_off(hw);
@@ -108,6 +132,7 @@ void sources_hw_stop(Sources* s, Pool* pool, uint32_t now_ms) {
     furi_stream_buffer_free(hw->subghz_buf);
     furi_stream_buffer_free(hw->ir_buf);
     furi_stream_buffer_free(hw->geiger_buf);
+    esp_hw_free(hw);
     ue_memzero(hw, sizeof(SourcesHw));
     free(hw);
     s->hw = NULL;
@@ -119,5 +144,6 @@ uint32_t sources_hw_poll(Sources* s, Pool* pool, uint32_t now_ms) {
     subghz_hw_poll(s, hw, pool, now_ms);
     ir_hw_poll(s, hw, pool, now_ms);
     adc_hw_poll(s, hw, pool, now_ms);
+    esp_hw_poll(s, hw, pool, now_ms);
     return geiger_hw_poll(s, hw, pool, now_ms);
 }

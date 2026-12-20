@@ -49,6 +49,27 @@ jobs:
           path: dist/*.fap
           if-no-files-found: error
 
+  esp32:
+    name: ESP32-S2 firmware
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.4.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (esp32s2)
+        shell: bash
+        run: |
+          . $IDF_PATH/export.sh
+          cd esp32
+          idf.py set-target esp32s2
+          idf.py build
+          cd build
+          esptool.py --chip esp32s2 merge_bin -o ../../ultra_entropy_esp32s2.bin @flash_args
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ultra_entropy_esp32s2
+          path: ultra_entropy_esp32s2.bin
+          if-no-files-found: error
+
   screens:
     name: Screens
     runs-on: ubuntu-latest

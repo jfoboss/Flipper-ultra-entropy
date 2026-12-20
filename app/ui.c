@@ -9,7 +9,7 @@
 static const char* const out_names[OutCount] =
     {"USB stream", "SD 1 MB", "SD 16 MB", "SD 128 MB", "Raw dump"};
 static const uint32_t out_sd_mb[OutCount] = {0, 1, 16, 128, 0};
-static const char* const src_names[SrcCount] = {"RNG", "Jitter", "Sub-GHz", "RSSI", "ADC", "IR", "Geiger"};
+static const char* const src_names[SrcCount] = {"RNG", "Jitter", "Sub-GHz", "RSSI", "ADC", "IR", "Geiger", "ESP32 RNG", "Wi-Fi"};
 
 uint32_t out_choice_sd_mb(OutChoice out) {
     return out < OutCount ? out_sd_mb[out] : 0;
@@ -20,7 +20,7 @@ const char* out_choice_name(OutChoice out) {
 }
 
 bool settings_row_live(SettingsRow row) {
-    return row == RowRadio || row == RowIr || row == RowGeiger || row == RowClicks;
+    return row != RowOut && row != RowMode;
 }
 
 static void fmt_bytes(char* buf, size_t len, uint64_t b) {
@@ -88,9 +88,27 @@ static const char* geiger_grid_text(GeigerState g) {
     }
 }
 
-/* Source state in the 4x2 grid: "--" when its hardware is not running */
+/* Wi-Fi board link, short form for the grid */
+static const char* link_grid_text(LinkState l) {
+    switch(l) {
+    case LinkProbing:
+    case LinkLost:
+        return "?";
+    case LinkNoBoard:
+        return "no";
+    case LinkBusy:
+        return "!";
+    default:
+        return "--";
+    }
+}
+
+/* Source state in the 3x3 grid: "--" when its hardware is not running */
 static const char* src_state_text(const Stats* st, SourceId id) {
     if(id == SrcGeiger && st->geiger != GeigerConnected) return geiger_grid_text(st->geiger);
+    if((id == SrcEspRng || id == SrcEspWifi) && st->esp.state != LinkConnected) {
+        return link_grid_text(st->esp.state);
+    }
     if(!st->src_active[id]) return "--";
     switch(st->src_state[id]) {
     case GuardStartup:
@@ -136,6 +154,14 @@ static void row_text(const Settings* set, SettingsRow row, const char** label, c
         *label = "Clicks";
         *value = set->clicks ? "On" : "Off";
         break;
+    case RowWifi:
+        *label = "Wi-Fi board";
+        *value = board_mode_name((BoardMode)set->esp);
+        break;
+    case RowWifiNoise:
+        *label = "Board noise";
+        *value = set->esp_noise == EspModeAdc ? "ADC" : "Wi-Fi";
+        break;
     default:
         *label = "";
         *value = "";
@@ -155,34 +181,32 @@ void ui_draw(Canvas* canvas, const UiModel* m) {
     const bool running = st->run != RunIdle && st->run != RunDone && st->run != RunError;
     char line[64], a[24], b[24];
 
-    canvas_set_font(canvas, FontPrimary);
-    canvas_draw_str(canvas, 0, 8, "ULTRA ENTROPY");
     canvas_set_font(canvas, FontSecondary);
-    canvas_draw_str_aligned(canvas, 127, 8, AlignRight, AlignBottom, running ? "RUN" : "IDLE");
-    canvas_draw_line(canvas, 0, 10, 127, 10);
 
-    /* Sources: 4 columns x 2 rows */
-    for(int i = 0; i < SrcCount; i++) {
-        const int x = (i % 4) * 32;
-        const int y = 18 + (i / 4) * 8;
-        canvas_draw_str(canvas, x, y, source_short_name((SourceId)i));
-        canvas_draw_str_aligned(
-            canvas, x + 29, y, AlignRight, AlignBottom, src_state_text(st, (SourceId)i));
-    }
-
-    /* Pool and credit rate */
+    /* Top line: pool credit (bits of the 320 a block needs), credit rate, run state */
     snprintf(
         line,
         sizeof(line),
-        "Pool %lu/%lub",
+        "%lu/%lub",
         (unsigned long)(st->pool_credit_mbits / 1000u),
         (unsigned long)(POOL_BLOCK_MBITS / 1000u));
-    canvas_draw_str(canvas, 0, 34, line);
+    canvas_draw_str(canvas, 0, 8, line);
     if(set->mode == GenModeDrbg && set->out != OutRaw && !st->drbg_seeded) {
-        canvas_draw_str_aligned(canvas, 127, 34, AlignRight, AlignBottom, "unseeded");
+        snprintf(a, sizeof(a), "unseeded");
     } else {
         fmt_rate(a, sizeof(a), m->credit_rate, "b");
-        canvas_draw_str_aligned(canvas, 127, 34, AlignRight, AlignBottom, a);
+    }
+    canvas_draw_str_aligned(canvas, 104, 8, AlignRight, AlignBottom, a);
+    canvas_draw_str_aligned(canvas, 127, 8, AlignRight, AlignBottom, running ? "RUN" : "IDLE");
+    canvas_draw_line(canvas, 0, 10, 127, 10);
+
+    /* Sources: 3 columns x 3 rows */
+    for(int i = 0; i < SrcCount; i++) {
+        const int x = (i % 3) * 44;
+        const int y = 18 + (i / 3) * 8;
+        canvas_draw_str(canvas, x, y, source_short_name((SourceId)i));
+        canvas_draw_str_aligned(
+            canvas, x + 38, y, AlignRight, AlignBottom, src_state_text(st, (SourceId)i));
     }
 
     /* Settings: two of RowCount rows visible, boxes at y 35..43 and 44..52 */
@@ -211,7 +235,36 @@ void ui_draw(Canvas* canvas, const UiModel* m) {
     /* Status */
     const char* text = run_text(st->run);
     const bool idle = st->run == RunIdle || st->run == RunDone || st->run == RunError;
-    if(idle && (m->row == RowGeiger || m->row == RowClicks)) {
+    if(idle && (m->row == RowWifi || m->row == RowWifiNoise)) {
+        const EspInfo* e = &st->esp;
+        switch(e->state) {
+        case LinkProbing:
+            canvas_draw_str(canvas, 0, 62, "Wi-Fi board: searching...");
+            break;
+        case LinkConnected:
+            snprintf(
+                line,
+                sizeof(line),
+                "Noise: %s, ok %lu/%lu",
+                esp_noise_name(e->status.noise),
+                (unsigned long)e->rng_gated,
+                (unsigned long)e->rng_frames);
+            canvas_draw_str(canvas, 0, 62, line);
+            break;
+        case LinkLost:
+            canvas_draw_str(canvas, 0, 62, "Board lost. Retrying...");
+            break;
+        case LinkNoBoard:
+            canvas_draw_str(canvas, 0, 62, "No board. Hold OK: retry");
+            break;
+        case LinkBusy:
+            canvas_draw_str(canvas, 0, 62, "UART busy. Hold OK: retry");
+            break;
+        default:
+            canvas_draw_str(canvas, 0, 62, "Wi-Fi board off");
+            break;
+        }
+    } else if(idle && (m->row == RowGeiger || m->row == RowClicks)) {
         switch(st->geiger) {
         case GeigerSearching:
             canvas_draw_str(canvas, 0, 62, "Geiger: searching...");
@@ -242,6 +295,8 @@ void ui_draw(Canvas* canvas, const UiModel* m) {
     } else if(st->out == OutRaw && !st->src_active[st->dump_src]) {
         const char* why = st->dump_src == SrcIr     ? "Raw: turn IR mode on" :
                           st->dump_src == SrcGeiger ? "Raw: no Geiger board" :
+                          st->dump_src == SrcEspWifi ? "Raw: no Wi-Fi noise" :
+                          st->dump_src == SrcEspRng  ? "Raw: no Wi-Fi board" :
                                                       "Raw: turn the radio on";
         canvas_draw_str(canvas, 0, 62, why);
     } else if(st->out == OutRaw) {
