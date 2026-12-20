@@ -22,7 +22,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define POOL_MAX_SOURCES         8u
+#define POOL_MAX_SOURCES         12u
 #define POOL_BLOCK_SIZE          32u
 #define POOL_FLUSH_MBITS         320000u
 #define POOL_DIGEST_CREDIT_MBITS 256000u

@@ -45,9 +45,12 @@ static UiModel base(void) {
     m.settings.geiger = GeigerAuto;
     m.settings.clicks = 1;
     m.stats.geiger = GeigerNoBoard;
+    m.settings.esp = BoardAuto;
+    m.settings.esp_noise = EspModeWifi;
+    m.stats.esp.state = LinkNoBoard;
     for(int i = 0; i < SrcCount; i++) {
         m.stats.src_state[i] = GuardOk;
-        m.stats.src_active[i] = i != SrcIr && i != SrcGeiger;
+        m.stats.src_active[i] = i != SrcIr && i != SrcGeiger && i != SrcEspRng && i != SrcEspWifi;
     }
     m.stats.pool_credit_mbits = 256000;
     m.stats.run = RunIdle;
@@ -180,6 +183,40 @@ int main(int argc, char** argv) {
     m.row = RowGeiger;
     shot(&m, "17_geiger_lost_running");
 
-    printf("17 screens\n");
+    m = base();
+    m.row = RowWifi;
+    m.stats.esp.state = LinkConnected;
+    m.stats.esp.status.noise = EspNoiseWifi;
+    m.stats.esp.rng_frames = 1503;
+    m.stats.esp.rng_gated = 1502;
+    m.stats.src_active[SrcEspRng] = true;
+    m.stats.src_active[SrcEspWifi] = true;
+    m.stats.src_state[SrcEspWifi] = GuardStartup;
+    shot(&m, "18_wifi_board_connected");
+
+    m = base();
+    m.row = RowWifiNoise;
+    m.settings.esp_noise = EspModeAdc;
+    m.stats.esp.state = LinkConnected;
+    m.stats.esp.status.noise = EspNoiseAdc;
+    m.stats.esp.rng_frames = 88;
+    m.stats.esp.rng_gated = 87;
+    m.stats.src_active[SrcEspRng] = true;
+    shot(&m, "19_wifi_board_adc");
+
+    m = base();
+    m.row = RowWifi;
+    shot(&m, "20_wifi_no_board");
+
+    m = base();
+    m.row = RowWifi;
+    m.stats.esp.state = LinkProbing;
+    m.stats.geiger = GeigerSearching;
+    m.stats.src_state[SrcRng] = GuardStartup;
+    m.stats.pool_credit_mbits = 0;
+    m.credit_rate = 0;
+    shot(&m, "21_start_searching");
+
+    printf("21 screens\n");
     return 0;
 }

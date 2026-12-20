@@ -3,13 +3,14 @@
  * known-answer vectors, health test cutoffs and behaviour, source guard
  * state machine, pool credit accounting, generator modes, source
  * bookkeeping (raw tap, TIM2 scheduler), Geiger timestamps and board
- * detection, and a statistical smoke test of
+ * detection, the Wi-Fi board protocol and link, and a statistical smoke test of
  * the whole pipeline.
  *
  * SPDX-License-Identifier: MIT
  */
 #include "../core/generator.h"
 #include "../core/health.h"
+#include "../core/esp_proto.h"
 #include "../core/hmac_drbg.h"
 #include "../core/pool.h"
 #include "../core/selftest.h"
@@ -653,6 +654,258 @@ static void test_geiger(void) {
     CHECK(s.guard[SrcGeiger].state == GuardFailed);
 }
 
+/* ---- Wi-Fi board protocol ---------------------------------------------------- */
+
+typedef struct {
+    EspFrame got[16];
+    int n;
+} FrameLog;
+
+static void log_frame(const EspFrame* f, void* ctx) {
+    FrameLog* l = ctx;
+    if(l->n < 16) l->got[l->n] = *f;
+    l->n++;
+}
+
+static void test_esp_proto(void) {
+    /* CRC-16/CCITT-FALSE check value */
+    CHECK(esp_crc16((const uint8_t*)"123456789", 9, 0xFFFFu) == 0x29B1u);
+
+    uint8_t frame[ESP_PROTO_MAX_FRAME];
+    uint8_t payload[ESP_PROTO_MAX_PAYLOAD + 1];
+    for(size_t i = 0; i < sizeof(payload); i++) payload[i] = (uint8_t)(i * 13u);
+    CHECK(esp_frame_encode(EspRng, 1, payload, ESP_PROTO_MAX_PAYLOAD + 1u, frame) == 0);
+    size_t n = esp_frame_encode(EspRng, 7, payload, 37, frame);
+    CHECK(n == ESP_PROTO_HEADER + 37u + 2u);
+    CHECK(frame[0] == 0xA5 && frame[1] == 0x5A && frame[2] == EspRng && frame[3] == 7);
+    CHECK(frame[4] == 37 && frame[5] == 0);
+
+    /* Round trip, one byte at a time */
+    EspParser p;
+    FrameLog log = {0};
+    esp_parser_init(&p);
+    for(size_t i = 0; i < n; i++) esp_parser_feed(&p, frame + i, 1, log_frame, &log);
+    CHECK(log.n == 1 && log.got[0].type == EspRng && log.got[0].seq == 7);
+    CHECK(log.got[0].len == 37 && memcmp(log.got[0].payload, payload, 37) == 0);
+
+    /* Garbage before, a corrupted frame, then a good one: only the good one */
+    uint8_t stream[3 * ESP_PROTO_MAX_FRAME];
+    size_t sl = 0;
+    const uint8_t junk[] = {0x00, 0xA5, 0x11, 0x5A, 0xA5, 0xA5};
+    memcpy(stream, junk, sizeof(junk));
+    sl += sizeof(junk);
+    size_t bad = esp_frame_encode(EspStatus, 1, payload, 20, stream + sl);
+    stream[sl + 10] ^= 0x40u; /* flip a payload bit */
+    sl += bad;
+    sl += esp_frame_encode(EspHelloAck, 2, payload, 5, stream + sl);
+    memset(&log, 0, sizeof(log));
+    esp_parser_init(&p);
+    CHECK(esp_parser_feed(&p, stream, sl, log_frame, &log) == 1);
+    CHECK(log.n == 1 && log.got[0].type == EspHelloAck && log.got[0].seq == 2);
+    CHECK(p.bad_crc == 1);
+
+    /* A sync inside a rejected frame is found again: a frame embedded in
+     * the payload of a frame with a bad CRC */
+    uint8_t inner[ESP_PROTO_MAX_FRAME];
+    size_t in_len = esp_frame_encode(EspStop, 9, NULL, 0, inner);
+    uint8_t outer[ESP_PROTO_MAX_FRAME];
+    size_t out_len = esp_frame_encode(EspRaw, 3, inner, in_len, outer);
+    outer[out_len - 1] ^= 1u; /* bad CRC of the outer frame */
+    memset(&log, 0, sizeof(log));
+    esp_parser_init(&p);
+    esp_parser_feed(&p, outer, out_len, log_frame, &log);
+    CHECK(log.n == 1 && log.got[0].type == EspStop && log.got[0].seq == 9);
+
+    /* A length over the limit is rejected at once, not waited for */
+    uint8_t huge[] = {0xA5, 0x5A, EspRng, 0, 0xFF, 0x7F};
+    memset(&log, 0, sizeof(log));
+    esp_parser_init(&p);
+    esp_parser_feed(&p, huge, sizeof(huge), log_frame, &log);
+    n = esp_frame_encode(EspStop, 4, NULL, 0, frame);
+    esp_parser_feed(&p, frame, n, log_frame, &log);
+    CHECK(p.bad_len == 1 && log.n == 1 && log.got[0].seq == 4);
+
+    /* Truncated frame waits; the rest completes it */
+    n = esp_frame_encode(EspRng, 5, payload, 100, frame);
+    memset(&log, 0, sizeof(log));
+    esp_parser_init(&p);
+    CHECK(esp_parser_feed(&p, frame, n - 3, log_frame, &log) == 0);
+    CHECK(esp_parser_feed(&p, frame + n - 3, 3, log_frame, &log) == 1);
+
+    /* Random noise never crashes the parser and rarely forms frames */
+    esp_parser_init(&p);
+    memset(&log, 0, sizeof(log));
+    for(int i = 0; i < 20000; i++) {
+        uint8_t b[64];
+        for(size_t j = 0; j < sizeof(b); j++) b[j] = (uint8_t)test_rand32();
+        esp_parser_feed(&p, b, sizeof(b), log_frame, &log);
+    }
+    CHECK(log.n == 0);
+    CHECK(p.have <= sizeof(p.buf));
+
+    /* Payload helpers */
+    EspHelloInfo h = {.proto = 1, .chip = ESP_CHIP_S2, .caps = 7, .fw_version = 0x0102}, h2;
+    n = esp_frame_encode(EspHelloAck, 0, payload, esp_hello_ack_encode(&h, payload), frame);
+    memset(&log, 0, sizeof(log));
+    esp_parser_init(&p);
+    esp_parser_feed(&p, frame, n, log_frame, &log);
+    CHECK(esp_hello_ack_decode(&log.got[0], &h2));
+    CHECK(h2.chip == ESP_CHIP_S2 && h2.caps == 7 && h2.fw_version == 0x0102);
+    EspStatusInfo st = {.noise = EspNoiseWifi, .channel = 6, .free_heap = 123456, .frames_seen = 0xDEADBEEF, .errors = 2}, st2;
+    n = esp_frame_encode(EspStatus, 0, payload, esp_status_encode(&st, payload), frame);
+    memset(&log, 0, sizeof(log));
+    esp_parser_feed(&p, frame, n, log_frame, &log);
+    CHECK(esp_status_decode(&log.got[0], &st2));
+    CHECK(st2.channel == 6 && st2.free_heap == 123456 && st2.frames_seen == 0xDEADBEEF);
+    CHECK(!esp_hello_ack_decode(&log.got[0], &h2)); /* wrong type */
+    EspFrame sf = {.type = EspStart, .len = 2, .payload = {ESP_START_RNG, EspModeAdc}};
+    EspStartCmd cmd;
+    CHECK(esp_start_decode(&sf, &cmd) && cmd.mode == EspModeAdc);
+    sf.payload[1] = 9;
+    CHECK(!esp_start_decode(&sf, &cmd));
+    EspFrame rf = {.type = EspRng, .len = 5 + 32};
+    rf.payload[0] = EspNoiseAdc;
+    rf.payload[1] = 0x78;
+    rf.payload[2] = 0x56;
+    rf.payload[3] = 0x34;
+    rf.payload[4] = 0x12;
+    EspRngView rv;
+    CHECK(esp_rng_decode(&rf, &rv) && rv.counter == 0x12345678u && rv.len == 32);
+    rf.len = 4;
+    CHECK(!esp_rng_decode(&rf, &rv));
+
+    /* Noise gate: credit only for consecutive frames with noise on */
+    EspRngGate g;
+    esp_rng_gate_reset(&g);
+    CHECK(!esp_rng_gate(&g, EspNoiseWifi, 10)); /* first frame: unknown history */
+    CHECK(esp_rng_gate(&g, EspNoiseWifi, 11));
+    CHECK(esp_rng_gate(&g, EspNoiseAdc, 12));
+    CHECK(!esp_rng_gate(&g, EspNoiseWifi, 14)); /* a frame lost */
+    CHECK(esp_rng_gate(&g, EspNoiseWifi, 15));
+    CHECK(!esp_rng_gate(&g, EspNoiseNone, 16)); /* noise off */
+    CHECK(!esp_rng_gate(&g, EspNoiseWifi, 17)); /* off in the previous frame */
+    CHECK(esp_rng_gate(&g, EspNoiseWifi, 18));
+    CHECK(!esp_rng_gate(&g, EspNoiseWifi, 0)); /* board rebooted */
+    CHECK(esp_rng_gate(&g, EspNoiseWifi, 1));
+    CHECK(!esp_rng_gate(&g, 7, 2)); /* unknown noise value */
+    esp_rng_gate_reset(&g);
+    CHECK(!esp_rng_gate(&g, EspNoiseWifi, 0xFFFFFFFFu));
+    CHECK(esp_rng_gate(&g, EspNoiseWifi, 0)); /* counter wraps */
+    CHECK(strcmp(esp_noise_name(EspNoiseAdc), "ADC") == 0);
+
+    /* Gated feed: a creditable source earns nothing on a gated-out sample */
+    Pool pool;
+    Sources s;
+    pool_init(&pool);
+    sources_init(&s, 0);
+    for(int i = 0; i < 1100; i++) { /* through the startup test */
+        uint32_t w = test_rand32();
+        source_feed(&s, &pool, SrcRng, w, &w, 4, 0);
+    }
+    CHECK(s.guard[SrcRng].state == GuardOk);
+    const uint64_t before_total = pool.src[SrcRng].credited_mbits_total;
+    const uint32_t before = pool.src[SrcRng].credit_mbits;
+    uint32_t w = test_rand32();
+    CHECK(source_feed_gated(&s, &pool, SrcRng, w, &w, 4, false, 0));
+    CHECK(pool.src[SrcRng].credit_mbits == before);
+    CHECK(pool.src[SrcRng].credited_mbits_total == before_total);
+    w = test_rand32();
+    CHECK(source_feed_gated(&s, &pool, SrcRng, w, &w, 4, true, 0));
+    CHECK(
+        pool.src[SrcRng].credit_mbits == before + SRC_RNG_CREDIT_MBITS ||
+        pool.src[SrcRng].credited_mbits_total > before_total); /* or it flushed */
+    /* S8 is a wide source: whole-word tap, and no credit yet */
+    CHECK(source_wide(SrcEspRng) && !source_wide(SrcEspWifi));
+    sources_set_active(&s, &pool, SrcEspRng, true, 0);
+    sources_tap_start(&s, SrcEspRng);
+    for(int i = 0; i < 1100; i++) {
+        w = test_rand32();
+        source_feed_gated(&s, &pool, SrcEspRng, w, &w, 4, true, 0);
+    }
+    CHECK(s.tap_len == RAW_TAP_SIZE); /* 4 bytes per sample */
+    CHECK(pool.src[SrcEspRng].credited_mbits_total == 0);
+    sources_tap_stop(&s);
+}
+
+static void test_esp_link(void) {
+    EspLink l;
+    uint32_t now = 100;
+    CHECK(strcmp(board_mode_name(BoardOn), "On") == 0);
+
+    esp_link_init(&l, BoardOff, now);
+    CHECK(l.state == LinkIdle && !esp_link_uart_wanted(&l));
+    CHECK(esp_link_poll(&l, now + 10000) == 0);
+
+    /* Auto, nobody answers: HELLO at 230400, then 115200, then give up */
+    esp_link_init(&l, BoardAuto, now);
+    CHECK(esp_link_uart_wanted(&l) && !esp_link_up(&l));
+    CHECK(esp_link_poll(&l, now) == EspActHello && l.baud == ESP_BAUD_MAIN);
+    CHECK(esp_link_poll(&l, now + ESP_HELLO_WAIT_MS - 1) == 0);
+    CHECK(esp_link_poll(&l, now + ESP_HELLO_WAIT_MS) == EspActHello && l.baud == ESP_BAUD_FALLBACK);
+    CHECK(esp_link_poll(&l, now + 2 * ESP_HELLO_WAIT_MS) == EspActClose);
+    CHECK(l.state == LinkNoBoard && !esp_link_uart_wanted(&l));
+    CHECK(esp_link_poll(&l, now + 100000) == 0);
+
+    /* Retry, the board answers at the fallback baud */
+    now = 5000;
+    esp_link_retry(&l, now);
+    CHECK(l.state == LinkProbing);
+    CHECK(esp_link_poll(&l, now) == EspActHello);
+    CHECK(esp_link_poll(&l, now + ESP_HELLO_WAIT_MS) == EspActHello);
+    esp_link_on_frame(&l, EspRng, now + 520); /* someone talks, but no ACK yet */
+    CHECK(l.state == LinkProbing);
+    esp_link_on_frame(&l, EspHelloAck, now + 600);
+    CHECK(l.state == LinkConnected && esp_link_up(&l) && l.baud == ESP_BAUD_FALLBACK);
+    CHECK(esp_link_poll(&l, now + 601) == EspActStart);
+    CHECK(esp_link_poll(&l, now + 602) == 0);
+
+    /* Noise mode change: START again */
+    esp_link_request_start(&l);
+    CHECK(esp_link_poll(&l, now + 603) == EspActStart);
+
+    /* Frames keep it up; silence makes it lost and HELLO repeats */
+    esp_link_on_frame(&l, EspRng, now + 1000);
+    CHECK(esp_link_poll(&l, now + 1000 + ESP_LOST_MS - 1) == 0);
+    CHECK(esp_link_poll(&l, now + 1000 + ESP_LOST_MS) == EspActHello);
+    CHECK(l.state == LinkLost && esp_link_uart_wanted(&l) && !esp_link_up(&l));
+    const uint32_t lost_at = now + 1000 + ESP_LOST_MS;
+    CHECK(esp_link_poll(&l, lost_at + ESP_REPROBE_MS - 1) == 0);
+    CHECK(esp_link_poll(&l, lost_at + ESP_REPROBE_MS) == EspActHello);
+    /* The board was rebooted: HELLO_ACK, connected, START */
+    esp_link_on_frame(&l, EspHelloAck, lost_at + 2500);
+    CHECK(l.state == LinkConnected);
+    CHECK(esp_link_poll(&l, lost_at + 2501) == EspActStart);
+    /* Lost again, then any frame brings it back without START */
+    esp_link_poll(&l, lost_at + 2501 + ESP_LOST_MS);
+    CHECK(l.state == LinkLost);
+    esp_link_on_frame(&l, EspStatus, lost_at + 9000);
+    CHECK(l.state == LinkConnected && esp_link_poll(&l, lost_at + 9001) == 0);
+
+    /* On: never gives up, probes the list again every ESP_ON_RETRY_MS */
+    now = 0;
+    esp_link_init(&l, BoardOn, now);
+    CHECK(esp_link_poll(&l, 0) == EspActHello);
+    CHECK(esp_link_poll(&l, ESP_HELLO_WAIT_MS) == EspActHello);
+    CHECK(esp_link_poll(&l, 2 * ESP_HELLO_WAIT_MS) == 0);
+    CHECK(l.state == LinkProbing);
+    CHECK(esp_link_poll(&l, ESP_HELLO_WAIT_MS + ESP_ON_RETRY_MS) == EspActHello);
+    CHECK(l.baud == ESP_BAUD_MAIN);
+
+    /* Busy UART: not held, retry probes again */
+    esp_link_set_busy(&l, 10);
+    CHECK(l.state == LinkBusy && !esp_link_uart_wanted(&l));
+    esp_link_on_frame(&l, EspHelloAck, 11); /* ignored while not listening */
+    CHECK(l.state == LinkBusy);
+    esp_link_retry(&l, 12);
+    CHECK(l.state == LinkProbing);
+
+    /* Time wrap */
+    now = 0xFFFFFF00u;
+    esp_link_init(&l, BoardAuto, now);
+    esp_link_poll(&l, now);
+    CHECK(esp_link_poll(&l, now + ESP_HELLO_WAIT_MS) == EspActHello);
+}
+
 int main(void) {
     test_sha256();
     test_hmac();
@@ -663,6 +916,8 @@ int main(void) {
     test_pool();
     test_sources();
     test_geiger();
+    test_esp_proto();
+    test_esp_link();
     test_generator();
     test_pipeline_stats();
     CHECK(selftest_run() == SelftestOk);

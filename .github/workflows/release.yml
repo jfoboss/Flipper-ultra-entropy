@@ -64,6 +64,13 @@ jobs:
           ufbt
           cp dist/ultra_entropy.fap "ultra_entropy-${{ steps.version.outputs.tag }}.fap"
 
+      - name: Build the ESP32-S2 firmware
+        if: steps.version.outputs.exists == 'false'
+        run: |
+          docker run --rm -v "$PWD":/project -w /project/esp32 espressif/idf:v5.4.1 bash -c \
+            "idf.py set-target esp32s2 && idf.py build && cd build && \
+             esptool.py --chip esp32s2 merge_bin -o /project/ultra_entropy_esp32s2-${{ steps.version.outputs.tag }}.bin @flash_args"
+
       - name: Release notes from changelog
         if: steps.version.outputs.exists == 'false'
         run: |
@@ -75,7 +82,7 @@ jobs:
           if [ ! -s notes.md ] || ! grep -q '[^[:space:]]' notes.md; then
             echo "::error::No '${{ steps.version.outputs.tag }}:' entry in docs/changelog.md"; exit 1
           fi
-          printf '\n---\nInstall: copy the .fap to `SD Card/apps/Tools/` with qFlipper. Built with the official release SDK.\n' >> notes.md
+          printf '\n---\nInstall: copy the .fap to `SD Card/apps/Tools/` with qFlipper. Built with the official release SDK.\n\nWi-Fi board (optional): flash the .bin to the ESP32-S2 at offset 0x0, see the README.\n' >> notes.md
           cat notes.md
 
       - name: Publish release
@@ -85,6 +92,7 @@ jobs:
         run: |
           gh release create "${{ steps.version.outputs.tag }}" \
             "ultra_entropy-${{ steps.version.outputs.tag }}.fap" \
+            "ultra_entropy_esp32s2-${{ steps.version.outputs.tag }}.bin" \
             --target "$GITHUB_SHA" \
             --title "Ultra Entropy ${{ steps.version.outputs.tag }}" \
             --notes-file notes.md

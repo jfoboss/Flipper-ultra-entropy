@@ -34,6 +34,8 @@ typedef enum {
     RowIr,
     RowGeiger,
     RowClicks,
+    RowWifi, /* Wi-Fi board: Auto / On / Off */
+    RowWifiNoise, /* noise source on the board: Wi-Fi / ADC */
     RowCount,
 } SettingsRow;
 
@@ -46,6 +48,8 @@ typedef struct {
     uint8_t dump_src; /* SourceId for OutRaw */
     uint8_t geiger; /* GeigerMode */
     uint8_t clicks; /* click on every Geiger pulse */
+    uint8_t esp; /* BoardMode */
+    uint8_t esp_noise; /* EspMode */
 } Settings;
 
 
@@ -79,6 +83,7 @@ typedef struct {
     GeigerState geiger;
     uint64_t geiger_pulses;
     uint32_t geiger_cpm;
+    EspInfo esp;
 } Stats;
 
 /* SD file size for an output choice, 0 for USB */
