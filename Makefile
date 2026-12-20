@@ -1,0 +1,38 @@
+CC ?= cc
+CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
+
+CORE_SRC = core/sha256.c core/hmac_drbg.c core/health.c core/pool.c core/generator.c core/selftest.c
+CORE_HDR = $(CORE_SRC:.c=.h)
+
+.PHONY: test fap clean screens
+
+test: build/test_core
+	./build/test_core
+
+build/test_core: tests/test_core.c tests/drbg_vectors.h $(CORE_SRC) $(CORE_HDR)
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ tests/test_core.c $(CORE_SRC)
+
+fap:
+	ufbt
+
+clean:
+	rm -rf build dist
+
+# Screen emulator: renders every screen with the firmware's own u8g2 and fonts
+FW_TAG ?= 1.5.1
+U8G2 = build/fw/lib/u8g2
+
+$(U8G2)/u8g2.h:
+	rm -rf build/fw
+	git clone -q --depth 1 --branch $(FW_TAG) --filter=blob:none --sparse \
+		https://github.com/flipperdevices/flipperzero-firmware build/fw
+	git -C build/fw sparse-checkout set lib/u8g2
+
+screens: $(U8G2)/u8g2.h
+	mkdir -p build/screens
+	$(CC) -std=gnu11 -O1 -Wall -Wextra -Werror -Itests/emu/include -isystem $(U8G2) \
+		-o build/emu_screens tests/emu/emu_main.c tests/emu/emu_canvas.c app/ui.c $(CORE_SRC) \
+		$(filter-out %glue.c,$(wildcard $(U8G2)/*.c)) -lm -no-pie -Wl,--unresolved-symbols=ignore-all
+	./build/emu_screens build/screens
+	python3 tests/emu/render.py build/screens 4
