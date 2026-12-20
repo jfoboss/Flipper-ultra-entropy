@@ -7,6 +7,7 @@
  *   S3 SrcRssi   — CC1101 RSSI readings
  *   S4 SrcAdc    — ADC noise on the internal reference channel
  *   S6 SrcIr     — IR receiver timings, manual mode (TIM2)
+ *   S7 SrcGeiger — intervals between Geiger board pulses (TIM17), optional
  *
  * Only S1 is credited. The others are mixed in with zero credit: they are
  * insurance in case S1 is broken or backdoored, and their raw samples can
@@ -21,6 +22,7 @@
 
 #include "../core/health.h"
 #include "../core/pool.h"
+#include "geiger.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -33,6 +35,7 @@ typedef enum {
     SrcRssi = 3,
     SrcAdc = 4,
     SrcIr = 5,
+    SrcGeiger = 6,
     SrcCount,
 } SourceId;
 
@@ -50,6 +53,11 @@ typedef enum {
 #define SRC_RSSI_H_MBITS   125u
 #define SRC_ADC_H_MBITS    500u
 #define SRC_IR_H_MBITS     500u
+/* S7: the low byte of a 64 MHz interval between decays is close to
+ * uniform, so the nominal H is higher. The architecture doc expects about
+ * 8 bits per interval; it stays uncredited until an ea_non_iid estimate
+ * from a real board backs that. */
+#define SRC_GEIGER_H_MBITS 4000u
 
 /* Uncredited accumulators are flushed into the pool this often. */
 #define SRC_MIX_FLUSH_MS 1000u
@@ -77,6 +85,13 @@ typedef enum {
 } Tim2Owner;
 
 Tim2Owner tim2_owner_for(RadioFreq f, bool ir_on);
+
+/* What the hardware sources should be doing. */
+typedef struct {
+    RadioFreq radio;
+    bool ir_on;
+    GeigerMode geiger;
+} HwConfig;
 
 /* ---- Raw dump ---------------------------------------------------------------- */
 
@@ -148,11 +163,22 @@ bool src_rng_harvest(Sources* s, Pool* pool, uint32_t words, uint32_t now_ms);
  * thread wake-up). */
 void src_jitter_event(Sources* s, Pool* pool, uint32_t now_ms);
 
-/* Start the ADC and the radio/IR set-up. Call from the worker thread. */
-void sources_hw_start(Sources* s, Pool* pool, RadioFreq f, bool ir_on, uint32_t now_ms);
-/* Apply a new band or IR mode. */
-void sources_hw_config(Sources* s, Pool* pool, RadioFreq f, bool ir_on, uint32_t now_ms);
-/* Release everything; the radio is put to sleep. */
+/* Start the ADC, the radio/IR set-up and Geiger detection. Call from the
+ * worker thread. */
+void sources_hw_start(Sources* s, Pool* pool, const HwConfig* cfg, uint32_t now_ms);
+/* Apply a new band, IR mode or Geiger mode. A new Geiger mode restarts
+ * detection. */
+void sources_hw_config(Sources* s, Pool* pool, const HwConfig* cfg, uint32_t now_ms);
+/* Search for the Geiger board again ("no board" or "lost"). */
+void sources_hw_geiger_retry(Sources* s, Pool* pool, uint32_t now_ms);
+/* Release everything; the radio is put to sleep, 5 V restored. */
 void sources_hw_stop(Sources* s, Pool* pool, uint32_t now_ms);
-/* Drain interrupt buffers, read RSSI and the ADC when due. */
-void sources_hw_poll(Sources* s, Pool* pool, uint32_t now_ms);
+/* Drain interrupt buffers, read RSSI and the ADC when due, run Geiger
+ * detection. Returns the number of new Geiger pulses (for clicks). */
+uint32_t sources_hw_poll(Sources* s, Pool* pool, uint32_t now_ms);
+
+/* Geiger detection state, for the screen. Idle if the hardware layer is
+ * not running. */
+GeigerState sources_hw_geiger_state(const Sources* s);
+uint64_t sources_hw_geiger_pulses(const Sources* s);
+uint32_t sources_hw_geiger_cpm(const Sources* s, uint32_t now_ms);

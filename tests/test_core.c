@@ -2,7 +2,8 @@
  * Host tests for core/ and the firmware-free part of sources/: NIST
  * known-answer vectors, health test cutoffs and behaviour, source guard
  * state machine, pool credit accounting, generator modes, source
- * bookkeeping (raw tap, TIM2 scheduler), and a statistical smoke test of
+ * bookkeeping (raw tap, TIM2 scheduler), Geiger timestamps and board
+ * detection, and a statistical smoke test of
  * the whole pipeline.
  *
  * SPDX-License-Identifier: MIT
@@ -523,6 +524,135 @@ static void test_pipeline_stats(void) {
     }
 }
 
+/* ---- S7 Geiger ------------------------------------------------------------ */
+
+static void test_geiger(void) {
+    /* Timestamp extension: overflow count in the high bits */
+    CHECK(geiger_extend(0, 0x1234, false) == 0x1234u);
+    CHECK(geiger_extend(3, 0xFFFF, false) == 0x3FFFFull);
+    /* Pending overflow, capture just after the wrap: it belongs to the next period */
+    CHECK(geiger_extend(3, 0x0005, true) == 0x40005ull);
+    /* Pending overflow, capture just before the wrap: it belongs to this one */
+    CHECK(geiger_extend(3, 0xFFF0, true) == 0x3FFF0ull);
+    CHECK(geiger_extend(0xFFFFFFFFu, 0x0001, true) == 0x1000000000001ull);
+    /* Monotonic across a wrap seen from either side */
+    CHECK(geiger_extend(7, 0xFFFE, true) < geiger_extend(8, 0x0001, false));
+
+    CHECK(strcmp(geiger_mode_name(GeigerAuto), "Auto") == 0);
+    CHECK(strcmp(geiger_mode_name(GeigerModeCount), "?") == 0);
+
+    GeigerDetect g;
+    uint64_t iv = 0;
+    uint32_t now = 1000;
+
+    /* Off: nothing listens */
+    geiger_init(&g, GeigerOff, now);
+    CHECK(g.state == GeigerIdle && !geiger_listening(&g) && !geiger_source_active(&g));
+    geiger_retry(&g, now);
+    CHECK(g.state == GeigerIdle);
+
+    /* Auto on a bare Flipper: search, give up after GEIGER_SEARCH_MS */
+    geiger_init(&g, GeigerAuto, now);
+    CHECK(g.state == GeigerSearching && geiger_listening(&g) && !geiger_source_active(&g));
+    geiger_poll(&g, now + GEIGER_SEARCH_MS - 1);
+    CHECK(g.state == GeigerSearching);
+    geiger_poll(&g, now + GEIGER_SEARCH_MS);
+    CHECK(g.state == GeigerNoBoard && !geiger_listening(&g));
+    CHECK(geiger_cpm(&g, now + GEIGER_SEARCH_MS) == 0);
+
+    /* Retry, then a board answers */
+    now += 60000;
+    geiger_retry(&g, now);
+    CHECK(g.state == GeigerSearching && g.pulses == 0);
+    const uint64_t t0 = 1000000;
+    CHECK(geiger_pulse(&g, t0, now, &iv) == GeigerPulseFirst);
+    CHECK(g.state == GeigerConnected && geiger_source_active(&g));
+    /* Ringing 10 us later is dropped and does not move the reference */
+    CHECK(geiger_pulse(&g, t0 + 640, now, &iv) == GeigerPulseGlitch);
+    CHECK(g.glitches == 1 && g.pulses == 1);
+    CHECK(geiger_pulse(&g, t0 + GEIGER_GLITCH_TICKS - 1, now, &iv) == GeigerPulseGlitch);
+    /* A real decay 3 s later: interval from the first pulse */
+    const uint64_t t1 = t0 + 3ull * GEIGER_TIMER_HZ;
+    CHECK(geiger_pulse(&g, t1, now + 3000, &iv) == GeigerPulseInterval);
+    CHECK(iv == 3ull * GEIGER_TIMER_HZ);
+    /* Exactly at the glitch limit counts */
+    CHECK(geiger_pulse(&g, t1 + GEIGER_GLITCH_TICKS, now + 3000, &iv) == GeigerPulseInterval);
+    CHECK(iv == GEIGER_GLITCH_TICKS);
+    CHECK(g.pulses == 3);
+
+    /* Average rate since listening started */
+    CHECK(geiger_cpm(&g, now + 5000) == 0); /* under 10 s: unknown */
+    CHECK(geiger_cpm(&g, now + 12000) == 15); /* 3 pulses in 12 s */
+
+    /* Connected Auto board never times out into NoBoard, only Lost */
+    const uint32_t last = now + 3000;
+    geiger_poll(&g, last + GEIGER_LOST_MS - 1);
+    CHECK(g.state == GeigerConnected);
+    geiger_poll(&g, last + GEIGER_LOST_MS);
+    CHECK(g.state == GeigerLost && geiger_listening(&g) && geiger_source_active(&g));
+    /* Lost stays lost without pulses, the next pulse brings it back */
+    geiger_poll(&g, last + 10u * GEIGER_LOST_MS);
+    CHECK(g.state == GeigerLost);
+    const uint64_t t2 = t1 + 600ull * GEIGER_TIMER_HZ;
+    CHECK(geiger_pulse(&g, t2, last + 600000, &iv) == GeigerPulseInterval);
+    CHECK(g.state == GeigerConnected);
+
+    /* Hardware stop: the next pulse starts a new chain, no interval across it */
+    geiger_forget_last(&g);
+    CHECK(geiger_pulse(&g, t2 + 100, last + 600001, &iv) == GeigerPulseFirst);
+
+    /* On: searches forever */
+    now = 50;
+    geiger_init(&g, GeigerOn, now);
+    geiger_poll(&g, now + 100u * GEIGER_SEARCH_MS);
+    CHECK(g.state == GeigerSearching && geiger_listening(&g));
+
+    /* Busy timer: not listening, retry searches again */
+    geiger_set_busy(&g, now);
+    CHECK(g.state == GeigerBusy && !geiger_listening(&g) && !geiger_source_active(&g));
+    geiger_retry(&g, now + 1);
+    CHECK(g.state == GeigerSearching);
+
+    /* Uint32 time wrap does not break the timeouts */
+    now = 0xFFFFF000u;
+    geiger_init(&g, GeigerAuto, now);
+    geiger_poll(&g, now + 1000u);
+    CHECK(g.state == GeigerSearching);
+    geiger_poll(&g, now + GEIGER_SEARCH_MS);
+    CHECK(g.state == GeigerNoBoard);
+
+    /* S7 in the source bookkeeping: uncredited, taps the low byte of the interval */
+    Pool p;
+    Sources s;
+    pool_init(&p);
+    sources_init(&s, 0);
+    CHECK(!s.active[SrcGeiger]);
+    CHECK(strcmp(source_short_name(SrcGeiger), "GEI") == 0);
+    CHECK(strcmp(source_file_name(SrcGeiger), "geiger") == 0);
+    sources_set_active(&s, &p, SrcGeiger, true, 0);
+    sources_tap_start(&s, SrcGeiger);
+    for(uint32_t i = 0; i < 2000; i++) {
+        uint64_t interval = (uint64_t)test_rand32() * 4u + 64u * 1000u;
+        source_feed(&s, &p, SrcGeiger, (uint32_t)interval, &interval, sizeof(interval), 0);
+    }
+    CHECK(s.samples[SrcGeiger] == 2000);
+    CHECK(s.tap_len == 2000);
+    CHECK(s.guard[SrcGeiger].state == GuardOk);
+    CHECK(p.src[SrcGeiger].credited_mbits_total == 0);
+    sources_tap_stop(&s);
+
+    /* A stuck board (same interval every time) trips the health tests */
+    sources_set_active(&s, &p, SrcGeiger, false, 0);
+    sources_set_active(&s, &p, SrcGeiger, true, 0);
+    bool tripped = false;
+    for(int i = 0; i < 20 && !tripped; i++) {
+        uint64_t interval = 64000u;
+        tripped = !source_feed(&s, &p, SrcGeiger, (uint32_t)interval, &interval, 8, 0);
+    }
+    CHECK(tripped);
+    CHECK(s.guard[SrcGeiger].state == GuardFailed);
+}
+
 int main(void) {
     test_sha256();
     test_hmac();
@@ -532,6 +662,7 @@ int main(void) {
     test_guard();
     test_pool();
     test_sources();
+    test_geiger();
     test_generator();
     test_pipeline_stats();
     CHECK(selftest_run() == SelftestOk);

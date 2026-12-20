@@ -42,9 +42,12 @@ static UiModel base(void) {
     m.settings.mode = GenModeTrng;
     m.settings.radio = Radio433;
     m.settings.dump_src = SrcSubGhz;
+    m.settings.geiger = GeigerAuto;
+    m.settings.clicks = 1;
+    m.stats.geiger = GeigerNoBoard;
     for(int i = 0; i < SrcCount; i++) {
         m.stats.src_state[i] = GuardOk;
-        m.stats.src_active[i] = i != SrcIr;
+        m.stats.src_active[i] = i != SrcIr && i != SrcGeiger;
     }
     m.stats.pool_credit_mbits = 256000;
     m.stats.run = RunIdle;
@@ -149,6 +152,34 @@ int main(int argc, char** argv) {
     m.row = RowIr;
     shot(&m, "13_raw_dump_ir_off");
 
-    printf("13 screens\n");
+    m = base();
+    m.row = RowGeiger;
+    m.stats.geiger = GeigerConnected;
+    m.stats.src_active[SrcGeiger] = true;
+    m.stats.src_state[SrcGeiger] = GuardStartup;
+    m.stats.geiger_pulses = 342;
+    m.stats.geiger_cpm = 19;
+    shot(&m, "14_geiger_connected");
+
+    m = base();
+    m.row = RowGeiger;
+    shot(&m, "15_geiger_no_board");
+
+    m = base();
+    m.row = RowClicks;
+    m.stats.geiger = GeigerSearching;
+    shot(&m, "16_geiger_searching");
+
+    m = base();
+    m.stats.geiger = GeigerLost;
+    m.stats.src_active[SrcGeiger] = true;
+    m.stats.src_state[SrcGeiger] = GuardOk;
+    m.stats.run = RunActive;
+    m.stats.out_bytes = 77u * 1024u * 1024u;
+    m.out_rate = 187000;
+    m.row = RowGeiger;
+    shot(&m, "17_geiger_lost_running");
+
+    printf("17 screens\n");
     return 0;
 }

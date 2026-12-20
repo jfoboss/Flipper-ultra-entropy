@@ -36,6 +36,14 @@ typedef struct {
     /* S4: ADC */
     FuriHalAdcHandle* adc;
     uint32_t adc_last_ms;
+
+    /* S7: Geiger board on A7, TIM17 input capture */
+    GeigerDetect geiger;
+    bool geiger_on; /* TIM17 running, 5 V and insomnia held */
+    bool otg_by_us; /* we turned 5 V on, so we turn it off */
+    FuriStreamBuffer* geiger_buf; /* 64-bit timestamps */
+    volatile uint32_t geiger_overflows;
+    volatile uint32_t geiger_drops;
 } SourcesHw;
 
 /* src_subghz.c */
@@ -52,6 +60,16 @@ void ir_hw_poll(Sources* s, SourcesHw* hw, Pool* pool, uint32_t now_ms);
 void adc_hw_start(SourcesHw* hw);
 void adc_hw_stop(SourcesHw* hw);
 void adc_hw_poll(Sources* s, SourcesHw* hw, Pool* pool, uint32_t now_ms);
+
+/* src_geiger.c */
+void geiger_hw_start(SourcesHw* hw, uint32_t now_ms); /* geiger_on, or Busy if TIM17 is taken */
+void geiger_hw_stop(SourcesHw* hw);
+/* New mode: stop, restart detection, start the hardware if it listens. */
+void geiger_hw_config(Sources* s, SourcesHw* hw, Pool* pool, GeigerMode mode, uint32_t now_ms);
+void geiger_hw_retry(Sources* s, SourcesHw* hw, Pool* pool, uint32_t now_ms);
+/* Feed captured pulses, run detection, start or stop the hardware to
+ * match it. Returns the number of accepted pulses. */
+uint32_t geiger_hw_poll(Sources* s, SourcesHw* hw, Pool* pool, uint32_t now_ms);
 
 /* Drain up to HW_DRAIN_MAX_SAMPLES samples of an interrupt buffer into a
  * source. The health sample is the low byte of each value. */

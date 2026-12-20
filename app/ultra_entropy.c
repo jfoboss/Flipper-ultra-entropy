@@ -3,7 +3,8 @@
  *
  * Works on a bare Flipper. Sources: STM32 hardware RNG (credited), and
  * mixed in without credit: CPU cycle jitter, Sub-GHz noise edges and RSSI,
- * ADC noise, IR timings in manual mode. Pipeline: health tests
+ * ADC noise, IR timings in manual mode, and pulse intervals of an optional
+ * Geiger counter board, found automatically. Pipeline: health tests
  * (SP 800-90B) -> SHA-256 pool -> TRNG blocks or HMAC_DRBG. Outputs: USB
  * CDC stream (second virtual COM port), a file on the SD card, or a raw
  * dump of one source's samples for an ea_non_iid estimate.
@@ -17,6 +18,7 @@
 
 #include <furi.h>
 #include <furi_hal.h>
+#include <furi_hal_speaker.h>
 #include <gui/gui.h>
 #include <input/input.h>
 #include <notification/notification.h>
@@ -32,7 +34,7 @@
 #define TAG "UltraEntropy"
 
 #define SETTINGS_PATH  APP_DATA_PATH("settings.bin")
-#define SETTINGS_MAGIC 0x55E2u
+#define SETTINGS_MAGIC 0x55E3u
 
 #define UI_REFRESH_MS      250u
 #define STATS_PUBLISH_MS   100u
@@ -51,11 +53,13 @@ typedef enum {
     WkUsbTx = (1 << 3),
     WkUsbRx = (1 << 4),
     WkUsbLine = (1 << 5),
-    WkReconfig = (1 << 6), /* radio band or IR mode changed */
+    WkReconfig = (1 << 6), /* radio band, IR mode or Geiger mode changed */
+    WkGeigerRetry = (1 << 7),
 } WorkerFlag;
 
-#define WK_ALL \
-    (WkStop | WkStartOutput | WkStopOutput | WkUsbTx | WkUsbRx | WkUsbLine | WkReconfig)
+#define WK_ALL                                                                         \
+    (WkStop | WkStartOutput | WkStopOutput | WkUsbTx | WkUsbRx | WkUsbLine | WkReconfig | \
+     WkGeigerRetry)
 
 typedef enum {
     EvInput,
@@ -104,12 +108,14 @@ static void settings_load(Settings* s) {
     s->radio = Radio433;
     s->ir = 0;
     s->dump_src = SrcSubGhz;
+    s->geiger = GeigerAuto;
+    s->clicks = 1;
     Storage* storage = furi_record_open(RECORD_STORAGE);
     File* file = storage_file_alloc(storage);
     if(storage_file_open(file, SETTINGS_PATH, FSAM_READ, FSOM_OPEN_EXISTING) &&
        storage_file_read(file, &tmp, sizeof(tmp)) == sizeof(tmp) && tmp.magic == SETTINGS_MAGIC &&
        tmp.out < OutCount && tmp.mode <= GenModeDrbg && tmp.radio < RadioCount && tmp.ir <= 1 &&
-       tmp.dump_src < SrcCount) {
+       tmp.dump_src < SrcCount && tmp.geiger < GeigerModeCount && tmp.clicks <= 1) {
         *s = tmp;
     }
     storage_file_close(file);
@@ -169,6 +175,9 @@ static void publish_stats(App* app, RunState run, uint64_t out_bytes, uint64_t o
     st->run = run;
     st->out_bytes = out_bytes;
     st->out_target = out_target;
+    st->geiger = sources_hw_geiger_state(&app->sources);
+    st->geiger_pulses = sources_hw_geiger_pulses(&app->sources);
+    st->geiger_cpm = sources_hw_geiger_cpm(&app->sources, now_ms());
     furi_mutex_release(app->mutex);
 }
 
@@ -183,6 +192,26 @@ static bool dump_flush(App* app, SdOut* sd, uint64_t* done, uint64_t target) {
     return ok;
 }
 
+/* A short tick on the speaker, as in Atomic Oracle. TIM16 drives the
+ * speaker; S7 uses TIM17, so they do not collide. */
+static void play_click(void) {
+    if(furi_hal_speaker_acquire(0)) {
+        furi_hal_speaker_start(1800.0f, 1.0f);
+        furi_delay_us(1500);
+        furi_hal_speaker_stop();
+        furi_hal_speaker_release();
+    }
+}
+
+static void read_hw_config(App* app, HwConfig* cfg, bool* clicks) {
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    cfg->radio = (RadioFreq)app->settings.radio;
+    cfg->ir_on = app->settings.ir;
+    cfg->geiger = (GeigerMode)app->settings.geiger;
+    *clicks = app->settings.clicks;
+    furi_mutex_release(app->mutex);
+}
+
 static int32_t worker_thread(void* context) {
     App* app = context;
     uint32_t now = now_ms();
@@ -190,11 +219,10 @@ static int32_t worker_thread(void* context) {
     generator_init(&app->gen, &app->pool);
     sources_init(&app->sources, now);
 
-    furi_mutex_acquire(app->mutex, FuriWaitForever);
-    RadioFreq radio = (RadioFreq)app->settings.radio;
-    bool ir_on = app->settings.ir;
-    furi_mutex_release(app->mutex);
-    sources_hw_start(&app->sources, &app->pool, radio, ir_on, now);
+    HwConfig hw_cfg;
+    bool clicks;
+    read_hw_config(app, &hw_cfg, &clicks);
+    sources_hw_start(&app->sources, &app->pool, &hw_cfg, now);
 
     const UsbOutNotify notify = {
         .thread = furi_thread_get_current_id(),
@@ -233,12 +261,10 @@ static int32_t worker_thread(void* context) {
         if(flags & WkStop) break;
 
         if(flags & WkReconfig) {
-            furi_mutex_acquire(app->mutex, FuriWaitForever);
-            radio = (RadioFreq)app->settings.radio;
-            ir_on = app->settings.ir;
-            furi_mutex_release(app->mutex);
-            sources_hw_config(&app->sources, &app->pool, radio, ir_on, now);
+            read_hw_config(app, &hw_cfg, &clicks);
+            sources_hw_config(&app->sources, &app->pool, &hw_cfg, now);
         }
+        if(flags & WkGeigerRetry) sources_hw_geiger_retry(&app->sources, &app->pool, now);
 
         if(flags & WkStopOutput) {
             if(usb) usb_out_free(usb);
@@ -294,7 +320,8 @@ static int32_t worker_thread(void* context) {
             if(flags & WkUsbRx) usb_out_drain_rx(usb);
         }
 
-        sources_hw_poll(&app->sources, &app->pool, now);
+        const uint32_t pulses = sources_hw_poll(&app->sources, &app->pool, now);
+        if(pulses && clicks) play_click();
         sources_poll(&app->sources, &app->pool, now);
 
         if(active && usb) {
@@ -410,6 +437,11 @@ static bool handle_input(App* app, const InputEvent* in) {
         return !(in->key == InputKeyBack && in->type == InputTypeShort);
     }
     if(in->type == InputTypeLong && in->key == InputKeyBack) return false;
+    if(in->type == InputTypeLong && in->key == InputKeyOk && app->row == RowGeiger) {
+        furi_thread_flags_set(furi_thread_get_id(app->worker), WkGeigerRetry);
+        notification_message(app->notif, &sequence_blink_blue_10);
+        return true;
+    }
     if(in->type != InputTypeShort && in->type != InputTypeRepeat) return true;
 
     furi_mutex_acquire(app->mutex, FuriWaitForever);
@@ -470,6 +502,15 @@ static bool handle_input(App* app, const InputEvent* in) {
             break;
         case RowIr:
             set->ir = !set->ir;
+            reconfig = true;
+            break;
+        case RowGeiger:
+            set->geiger =
+                (uint8_t)((set->geiger + (right ? 1u : GeigerModeCount - 1u)) % GeigerModeCount);
+            reconfig = true;
+            break;
+        case RowClicks:
+            set->clicks = !set->clicks;
             reconfig = true;
             break;
         default:

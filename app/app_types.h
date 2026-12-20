@@ -32,6 +32,8 @@ typedef enum {
     RowMode, /* "Source" when Out is a raw dump */
     RowRadio,
     RowIr,
+    RowGeiger,
+    RowClicks,
     RowCount,
 } SettingsRow;
 
@@ -42,6 +44,8 @@ typedef struct {
     uint8_t radio; /* RadioFreq */
     uint8_t ir; /* IR manual mode on/off */
     uint8_t dump_src; /* SourceId for OutRaw */
+    uint8_t geiger; /* GeigerMode */
+    uint8_t clicks; /* click on every Geiger pulse */
 } Settings;
 
 
@@ -72,6 +76,9 @@ typedef struct {
     uint64_t out_bytes; /* bytes, or dump symbols for OutRaw */
     uint64_t out_target;
     char file_name[40];
+    GeigerState geiger;
+    uint64_t geiger_pulses;
+    uint32_t geiger_cpm;
 } Stats;
 
 /* SD file size for an output choice, 0 for USB */
