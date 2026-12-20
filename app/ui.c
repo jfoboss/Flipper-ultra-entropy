@@ -9,7 +9,7 @@
 static const char* const out_names[OutCount] =
     {"USB stream", "SD 1 MB", "SD 16 MB", "SD 128 MB", "Raw dump"};
 static const uint32_t out_sd_mb[OutCount] = {0, 1, 16, 128, 0};
-static const char* const src_names[SrcCount] = {"RNG", "Jitter", "Sub-GHz", "RSSI", "ADC", "IR"};
+static const char* const src_names[SrcCount] = {"RNG", "Jitter", "Sub-GHz", "RSSI", "ADC", "IR", "Geiger"};
 
 uint32_t out_choice_sd_mb(OutChoice out) {
     return out < OutCount ? out_sd_mb[out] : 0;
@@ -20,7 +20,7 @@ const char* out_choice_name(OutChoice out) {
 }
 
 bool settings_row_live(SettingsRow row) {
-    return row == RowRadio || row == RowIr;
+    return row == RowRadio || row == RowIr || row == RowGeiger || row == RowClicks;
 }
 
 static void fmt_bytes(char* buf, size_t len, uint64_t b) {
@@ -72,8 +72,25 @@ static const char* run_text(RunState run) {
     return "";
 }
 
-/* Source state in the 3x2 grid: "--" when its hardware is not running */
+/* Geiger board detection, short form for the grid */
+static const char* geiger_grid_text(GeigerState g) {
+    switch(g) {
+    case GeigerSearching:
+        return "?";
+    case GeigerNoBoard:
+        return "no";
+    case GeigerLost:
+        return "?";
+    case GeigerBusy:
+        return "!";
+    default:
+        return "--";
+    }
+}
+
+/* Source state in the 4x2 grid: "--" when its hardware is not running */
 static const char* src_state_text(const Stats* st, SourceId id) {
+    if(id == SrcGeiger && st->geiger != GeigerConnected) return geiger_grid_text(st->geiger);
     if(!st->src_active[id]) return "--";
     switch(st->src_state[id]) {
     case GuardStartup:
@@ -81,9 +98,9 @@ static const char* src_state_text(const Stats* st, SourceId id) {
     case GuardOk:
         return "ok";
     case GuardFailed:
-        return "err";
+        return "!";
     case GuardDisabled:
-        return "off";
+        return "x";
     }
     return "?";
 }
@@ -111,6 +128,14 @@ static void row_text(const Settings* set, SettingsRow row, const char** label, c
         *label = "IR mode";
         *value = set->ir ? "On" : "Off";
         break;
+    case RowGeiger:
+        *label = "Geiger";
+        *value = geiger_mode_name((GeigerMode)set->geiger);
+        break;
+    case RowClicks:
+        *label = "Clicks";
+        *value = set->clicks ? "On" : "Off";
+        break;
     default:
         *label = "";
         *value = "";
@@ -136,12 +161,13 @@ void ui_draw(Canvas* canvas, const UiModel* m) {
     canvas_draw_str_aligned(canvas, 127, 8, AlignRight, AlignBottom, running ? "RUN" : "IDLE");
     canvas_draw_line(canvas, 0, 10, 127, 10);
 
-    /* Sources: 3 columns x 2 rows */
+    /* Sources: 4 columns x 2 rows */
     for(int i = 0; i < SrcCount; i++) {
-        const int x = (i % 3) * 43;
-        const int y = 18 + (i / 3) * 8;
+        const int x = (i % 4) * 32;
+        const int y = 18 + (i / 4) * 8;
         canvas_draw_str(canvas, x, y, source_short_name((SourceId)i));
-        canvas_draw_str(canvas, x + 21, y, src_state_text(st, (SourceId)i));
+        canvas_draw_str_aligned(
+            canvas, x + 29, y, AlignRight, AlignBottom, src_state_text(st, (SourceId)i));
     }
 
     /* Pool and credit rate */
@@ -184,11 +210,40 @@ void ui_draw(Canvas* canvas, const UiModel* m) {
 
     /* Status */
     const char* text = run_text(st->run);
-    if(text) {
+    const bool idle = st->run == RunIdle || st->run == RunDone || st->run == RunError;
+    if(idle && (m->row == RowGeiger || m->row == RowClicks)) {
+        switch(st->geiger) {
+        case GeigerSearching:
+            canvas_draw_str(canvas, 0, 62, "Geiger: searching...");
+            break;
+        case GeigerConnected:
+        case GeigerLost:
+            snprintf(
+                line,
+                sizeof(line),
+                "%s %lu pulses %lu cpm",
+                st->geiger == GeigerLost ? "Lost" : "Geiger",
+                (unsigned long)st->geiger_pulses,
+                (unsigned long)st->geiger_cpm);
+            canvas_draw_str(canvas, 0, 62, line);
+            break;
+        case GeigerNoBoard:
+            canvas_draw_str(canvas, 0, 62, "No board. Hold OK: retry");
+            break;
+        case GeigerBusy:
+            canvas_draw_str(canvas, 0, 62, "TIM17 busy. Hold OK: retry");
+            break;
+        default:
+            canvas_draw_str(canvas, 0, 62, "Geiger off");
+            break;
+        }
+    } else if(text) {
         canvas_draw_str(canvas, 0, 62, text);
     } else if(st->out == OutRaw && !st->src_active[st->dump_src]) {
-        canvas_draw_str(canvas, 0, 62, st->dump_src == SrcIr ? "Raw: turn IR mode on" :
-                                                               "Raw: turn the radio on");
+        const char* why = st->dump_src == SrcIr     ? "Raw: turn IR mode on" :
+                          st->dump_src == SrcGeiger ? "Raw: no Geiger board" :
+                                                      "Raw: turn the radio on";
+        canvas_draw_str(canvas, 0, 62, why);
     } else if(st->out == OutRaw) {
         unsigned pct = st->out_target ? (unsigned)(st->out_bytes * 100u / st->out_target) : 0;
         fmt_rate(b, sizeof(b), m->out_rate, "");

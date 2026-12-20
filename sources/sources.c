@@ -2,8 +2,8 @@
  * SPDX-License-Identifier: MIT */
 #include "sources.h"
 
-static const char* const short_names[SrcCount] = {"RNG", "JIT", "SUB", "RSI", "ADC", "IR"};
-static const char* const file_names[SrcCount] = {"rng", "jitter", "subghz", "rssi", "adc", "ir"};
+static const char* const short_names[SrcCount] = {"RNG", "JIT", "SUB", "RSI", "ADC", "IR", "GEI"};
+static const char* const file_names[SrcCount] = {"rng", "jitter", "subghz", "rssi", "adc", "ir", "geiger"};
 
 static const uint32_t h_mbits[SrcCount] = {
     SRC_RNG_H_MBITS,
@@ -12,9 +12,10 @@ static const uint32_t h_mbits[SrcCount] = {
     SRC_RSSI_H_MBITS,
     SRC_ADC_H_MBITS,
     SRC_IR_H_MBITS,
+    SRC_GEIGER_H_MBITS,
 };
 
-static const uint32_t credit_mbits[SrcCount] = {SRC_RNG_CREDIT_MBITS, 0, 0, 0, 0, 0};
+static const uint32_t credit_mbits[SrcCount] = {SRC_RNG_CREDIT_MBITS, 0, 0, 0, 0, 0, 0};
 
 static const uint32_t freq_hz[RadioCount] = {0, 315000000u, 433920000u, 868350000u};
 static const char* const freq_names[RadioCount] = {"Off", "315 MHz", "433.92", "868.35"};
