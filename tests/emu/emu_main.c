@@ -217,6 +217,60 @@ int main(int argc, char** argv) {
     m.credit_rate = 0;
     shot(&m, "21_start_searching");
 
-    printf("21 screens\n");
+
+    m = base();
+    m.settings.out = OutKey;
+    m.stats.out = OutKey;
+    shot(&m, "22_key_idle");
+
+    m.stats.run = RunResult;
+    m.settings.key_fmt = KeyHex256;
+    strcpy(m.stats.result, "3f9a0c55e12b7d4419c8a0f2b6e3d71c5a08e94b2f61d3c7a9e04b15c82f6d0e");
+    m.stats.result_decibits = 2560;
+    shot(&m, "23_key_hex");
+
+    m = base();
+    m.settings.out = OutPassword;
+    m.stats.out = OutPassword;
+    m.stats.run = RunResult;
+    m.settings.pw_len = 1;
+    strcpy(m.stats.result, "q7#Lw!t2R{e9^Vx@");
+    m.stats.result_decibits = 1049;
+    shot(&m, "24_password");
+
+    m = base();
+    m.settings.out = OutDiceware;
+    m.stats.out = OutDiceware;
+    m.stats.run = RunResult;
+    m.settings.dw_words = 2;
+    strcpy(m.stats.result, "untidy glacier tamale overhand pebble mustiness");
+    m.stats.result_decibits = 775;
+    shot(&m, "25_diceware");
+
+    m = base();
+    m.settings.out = OutDice;
+    m.stats.out = OutDice;
+    m.stats.run = RunResult;
+    m.settings.die = 6;
+    strcpy(m.stats.result, "17");
+    m.stats.result_decibits = 43;
+    shot(&m, "26_dice_d20");
+
+    m = base();
+    m.settings.out = OutYesNo;
+    m.stats.out = OutYesNo;
+    m.stats.run = RunResult;
+    strcpy(m.stats.result, "YES");
+    m.stats.result_decibits = 10;
+    shot(&m, "27_yes_no");
+
+    m = base();
+    m.settings.out = OutDiceware;
+    m.stats.out = OutDiceware;
+    m.stats.run = RunError;
+    strcpy(m.stats.result, RESULT_ERR_NO_LIST);
+    shot(&m, "28_no_word_list");
+
+    printf("28 screens\n");
     return 0;
 }

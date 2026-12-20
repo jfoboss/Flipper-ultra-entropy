@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
 
-CORE_SRC = core/sha256.c core/hmac_drbg.c core/health.c core/pool.c core/generator.c core/selftest.c core/esp_proto.c
+CORE_SRC = core/sha256.c core/hmac_drbg.c core/health.c core/pool.c core/generator.c core/selftest.c core/esp_proto.c core/oracle_core.c core/picks.c
 CORE_HDR = $(CORE_SRC:.c=.h)
 # Firmware-free parts of sources/: bookkeeping, raw tap, TIM2 scheduler,
 # Geiger timestamps and board detection, Wi-Fi board link
@@ -10,8 +10,14 @@ PORT_HDR = $(CORE_HDR) sources/sources.h sources/geiger.h sources/esp_link.h
 
 .PHONY: test fap clean screens
 
-test: build/test_core
+test: build/test_core build/test_oracle_core
 	./build/test_core
+	./build/test_oracle_core
+
+# Atomic Oracle's own tests for oracle_core, unchanged
+build/test_oracle_core: tests/test_oracle_core.c core/oracle_core.c core/oracle_core.h
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ tests/test_oracle_core.c core/oracle_core.c -lm
 
 build/test_core: tests/test_core.c tests/drbg_vectors.h $(PORT_SRC) $(PORT_HDR)
 	mkdir -p build

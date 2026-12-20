@@ -5,14 +5,19 @@
 
 #include <gui/canvas.h>
 #include <stdio.h>
+#include <string.h>
 
 static const char* const out_names[OutCount] =
-    {"USB stream", "SD 1 MB", "SD 16 MB", "SD 128 MB", "Raw dump"};
-static const uint32_t out_sd_mb[OutCount] = {0, 1, 16, 128, 0};
+    {"USB stream", "SD 1 MB", "SD 16 MB", "SD 128 MB", "Raw dump", "Key", "Password", "Diceware", "Dice", "Yes / No"};
+static const uint32_t out_sd_mb[OutCount] = {0, 1, 16, 128, 0, 0, 0, 0, 0, 0};
 static const char* const src_names[SrcCount] = {"RNG", "Jitter", "Sub-GHz", "RSSI", "ADC", "IR", "Geiger", "ESP32 RNG", "Wi-Fi"};
 
 uint32_t out_choice_sd_mb(OutChoice out) {
     return out < OutCount ? out_sd_mb[out] : 0;
+}
+
+bool out_choice_screen(OutChoice out) {
+    return out >= OutKey && out < OutCount;
 }
 
 const char* out_choice_name(OutChoice out) {
@@ -68,6 +73,8 @@ static const char* run_text(RunState run) {
         return "Done. OK: again";
     case RunError:
         return "SD error";
+    case RunResult:
+        return NULL;
     }
     return "";
 }
@@ -133,6 +140,27 @@ static void row_text(const Settings* set, SettingsRow row, const char** label, c
         if(set->out == OutRaw) {
             *label = "Source";
             *value = set->dump_src < SrcCount ? src_names[set->dump_src] : "?";
+        } else if(set->out == OutKey) {
+            *label = "Format";
+            *value = key_format_name((KeyFormat)set->key_fmt);
+        } else if(set->out == OutPassword) {
+            static char len_text[16];
+            snprintf(len_text, sizeof(len_text), "%u chars", password_lengths[set->pw_len % PASSWORD_LENGTHS]);
+            *label = "Length";
+            *value = len_text;
+        } else if(set->out == OutDiceware) {
+            static char words_text[16];
+            snprintf(words_text, sizeof(words_text), "%u words", diceware_word_counts[set->dw_words % DICEWARE_COUNTS]);
+            *label = "Words";
+            *value = words_text;
+        } else if(set->out == OutDice) {
+            static char die_text[12];
+            snprintf(die_text, sizeof(die_text), "D%u", dice_sides[set->die % DICE_COUNT]);
+            *label = "Die";
+            *value = die_text;
+        } else if(set->out == OutYesNo) {
+            *label = "Mode";
+            *value = "TRNG";
         } else {
             *label = "Mode";
             *value = set->mode == GenModeTrng ? "TRNG" : "DRBG";
@@ -169,16 +197,93 @@ static void row_text(const Settings* set, SettingsRow row, const char** label, c
     }
 }
 
+/* Text in the monospaced font, 21 characters a line. Words are kept
+ * whole when the text has spaces (diceware); keys and passwords are cut
+ * at the line width. */
+static void draw_wrapped(Canvas* canvas, const char* text, int y0, int max_lines) {
+    const size_t cols = 21;
+    char line[24];
+    const char* p = text;
+    /* Text without spaces (keys, passwords) is cut into equal lines, so a
+     * 64-char hex key shows as 4 x 16 instead of 3 x 21 plus one char. */
+    const bool words = strchr(text, ' ') != NULL;
+    size_t total = strlen(text);
+    size_t per_line = cols;
+    if(!words && total > cols) {
+        size_t lines = (total + cols - 1) / cols;
+        per_line = (total + lines - 1) / lines;
+    }
+    for(int l = 0; l < max_lines && *p; l++) {
+        size_t n = strlen(p);
+        if(n > per_line) {
+            n = per_line;
+            if(words) {
+                size_t cut = cols;
+                while(cut > 0 && p[cut] != ' ') cut--;
+                if(cut > 0) n = cut;
+            }
+        }
+        memcpy(line, p, n);
+        line[n] = 0;
+        canvas_draw_str_aligned(canvas, 64, y0 + l * 10, AlignCenter, AlignBottom, line);
+        p += n;
+        while(*p == ' ') p++;
+    }
+    memset(line, 0, sizeof(line));
+}
+
+static void draw_result(Canvas* canvas, const UiModel* m) {
+    const Stats* st = &m->stats;
+    const Settings* set = &m->settings;
+    char line[48];
+    const char* name = out_choice_name(st->out);
+    canvas_set_font(canvas, FontPrimary);
+    canvas_draw_str(canvas, 0, 8, name);
+    canvas_set_font(canvas, FontSecondary);
+    const char* label;
+    const char* value;
+    row_text(set, RowMode, &label, &value);
+    if(st->out != OutYesNo) canvas_draw_str_aligned(canvas, 127, 8, AlignRight, AlignBottom, value);
+    canvas_draw_line(canvas, 0, 10, 127, 10);
+
+    if(st->out == OutDice || st->out == OutYesNo) {
+        if(st->out == OutDice) {
+            canvas_set_font(canvas, FontBigNumbers);
+        } else {
+            canvas_set_font(canvas, FontPrimary);
+        }
+        canvas_draw_str_aligned(canvas, 64, 34, AlignCenter, AlignCenter, st->result);
+    } else {
+        canvas_set_font(canvas, FontKeyboard);
+        draw_wrapped(canvas, st->result, 22, 4);
+    }
+
+    canvas_set_font(canvas, FontSecondary);
+    snprintf(
+        line,
+        sizeof(line),
+        "%lu.%lu bits",
+        (unsigned long)(st->result_decibits / 10u),
+        (unsigned long)(st->result_decibits % 10u));
+    canvas_draw_str(canvas, 0, 63, line);
+    canvas_draw_str_aligned(canvas, 127, 63, AlignRight, AlignBottom, "OK: new  Back");
+}
+
 void ui_draw(Canvas* canvas, const UiModel* m) {
     canvas_clear(canvas);
     if(m->selftest != SelftestOk) {
         draw_selftest_failure(canvas, m->selftest);
         return;
     }
+    if(m->stats.run == RunResult) {
+        draw_result(canvas, m);
+        return;
+    }
 
     const Stats* st = &m->stats;
     const Settings* set = &m->settings;
-    const bool running = st->run != RunIdle && st->run != RunDone && st->run != RunError;
+    const bool running = st->run != RunIdle && st->run != RunDone && st->run != RunError &&
+                         st->run != RunResult;
     char line[64], a[24], b[24];
 
     canvas_set_font(canvas, FontSecondary);
@@ -234,6 +339,8 @@ void ui_draw(Canvas* canvas, const UiModel* m) {
 
     /* Status */
     const char* text = run_text(st->run);
+    if(st->run == RunError && strcmp(st->result, RESULT_ERR_NO_LIST) == 0) text = "No word list";
+    if(st->run == RunIdle && out_choice_screen((OutChoice)set->out)) text = "OK: show";
     const bool idle = st->run == RunIdle || st->run == RunDone || st->run == RunError;
     if(idle && (m->row == RowWifi || m->row == RowWifiNoise)) {
         const EspInfo* e = &st->esp;

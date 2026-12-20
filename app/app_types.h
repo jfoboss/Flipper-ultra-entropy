@@ -8,6 +8,7 @@
 
 #include "../core/generator.h"
 #include "../core/health.h"
+#include "../core/picks.h"
 #include "../core/pool.h"
 #include "../core/selftest.h"
 #include "../sources/sources.h"
@@ -23,13 +24,19 @@ typedef enum {
     OutSd16M,
     OutSd128M,
     OutRaw, /* raw samples of one source to the SD card */
+    /* On the screen */
+    OutKey,
+    OutPassword,
+    OutDiceware,
+    OutDice,
+    OutYesNo,
     OutCount,
 } OutChoice;
 
 /* Settings rows on the main screen */
 typedef enum {
     RowOut = 0,
-    RowMode, /* "Source" when Out is a raw dump */
+    RowMode, /* "Source" for a raw dump, the parameter of a screen output */
     RowRadio,
     RowIr,
     RowGeiger,
@@ -50,6 +57,10 @@ typedef struct {
     uint8_t clicks; /* click on every Geiger pulse */
     uint8_t esp; /* BoardMode */
     uint8_t esp_noise; /* EspMode */
+    uint8_t key_fmt; /* KeyFormat */
+    uint8_t pw_len; /* index into password_lengths */
+    uint8_t dw_words; /* index into diceware_word_counts */
+    uint8_t die; /* index into dice_sides */
 } Settings;
 
 
@@ -61,6 +72,7 @@ typedef enum {
     RunNoEntropy, /* the credited source is failed or disabled */
     RunDone,
     RunError,
+    RunResult, /* a screen output is shown */
 } RunState;
 
 typedef struct {
@@ -84,7 +96,15 @@ typedef struct {
     uint64_t geiger_pulses;
     uint32_t geiger_cpm;
     EspInfo esp;
+    /* Screen output: the secret and its strength. Wiped when closed. */
+    char result[112];
+    uint32_t result_decibits;
 } Stats;
+
+#define RESULT_ERR_NO_LIST "no word list"
+
+/* Screen outputs */
+bool out_choice_screen(OutChoice out);
 
 /* SD file size for an output choice, 0 for USB */
 uint32_t out_choice_sd_mb(OutChoice out);

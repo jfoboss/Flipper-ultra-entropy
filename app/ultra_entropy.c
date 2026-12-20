@@ -7,8 +7,9 @@
  * Geiger counter board and of an optional ESP32-S2 Wi-Fi board with our
  * firmware (its hardware RNG and Wi-Fi noise), both found automatically. Pipeline: health tests
  * (SP 800-90B) -> SHA-256 pool -> TRNG blocks or HMAC_DRBG. Outputs: USB
- * CDC stream (second virtual COM port), a file on the SD card, or a raw
- * dump of one source's samples for an ea_non_iid estimate.
+ * CDC stream (second virtual COM port), a file on the SD card, a raw
+ * dump of one source's samples for an ea_non_iid estimate, or on the
+ * screen: a key, a password, a diceware phrase, a die roll, yes or no.
  *
  * Threads: the GUI thread draws and handles keys; the worker thread owns
  * the sources, the pool, the generator and the outputs. The GUI reads a
@@ -35,7 +36,17 @@
 #define TAG "UltraEntropy"
 
 #define SETTINGS_PATH  APP_DATA_PATH("settings.bin")
-#define SETTINGS_MAGIC 0x55E4u
+#define SETTINGS_MAGIC 0x55E5u
+
+/* Diceware: the user's own list wins over the bundled EFF list */
+#define WORDLIST_USER  APP_DATA_PATH("wordlist.txt")
+#define WORDLIST_ASSET APP_ASSETS_PATH("eff_large_wordlist.txt")
+/* Longer words are skipped: 8 words of 9 letters wrap into 4 lines of 21
+ * columns on the screen. The EFF list's longest word has 9 letters. */
+#define WORD_MAX 9u
+_Static_assert(
+    8u * (WORD_MAX + 1u) <= sizeof(((Stats*)0)->result),
+    "diceware phrase must fit the result buffer");
 
 #define UI_REFRESH_MS      250u
 #define STATS_PUBLISH_MS   100u
@@ -114,13 +125,19 @@ static void settings_load(Settings* s) {
     s->clicks = 1;
     s->esp = BoardAuto;
     s->esp_noise = EspModeWifi;
+    s->key_fmt = KeyHex256;
+    s->pw_len = 1; /* 16 */
+    s->dw_words = 2; /* 6 */
+    s->die = 2; /* D6 */
     Storage* storage = furi_record_open(RECORD_STORAGE);
     File* file = storage_file_alloc(storage);
     if(storage_file_open(file, SETTINGS_PATH, FSAM_READ, FSOM_OPEN_EXISTING) &&
        storage_file_read(file, &tmp, sizeof(tmp)) == sizeof(tmp) && tmp.magic == SETTINGS_MAGIC &&
        tmp.out < OutCount && tmp.mode <= GenModeDrbg && tmp.radio < RadioCount && tmp.ir <= 1 &&
        tmp.dump_src < SrcCount && tmp.geiger < GeigerModeCount && tmp.clicks <= 1 &&
-       tmp.esp < BoardModeCount && tmp.esp_noise < EspModeCount) {
+       tmp.esp < BoardModeCount && tmp.esp_noise < EspModeCount &&
+       tmp.key_fmt < KeyFormatCount && tmp.pw_len < PASSWORD_LENGTHS &&
+       tmp.dw_words < DICEWARE_COUNTS && tmp.die < DICE_COUNT) {
         *s = tmp;
     }
     storage_file_close(file);
@@ -184,6 +201,157 @@ static void publish_stats(App* app, RunState run, uint64_t out_bytes, uint64_t o
     st->geiger_pulses = sources_hw_geiger_pulses(&app->sources);
     st->geiger_cpm = sources_hw_geiger_cpm(&app->sources, now_ms());
     sources_hw_esp_info(&app->sources, &st->esp);
+    furi_mutex_release(app->mutex);
+}
+
+/* ---- Screen outputs ----------------------------------------------------------- */
+
+static size_t pick_fill(void* ctx, uint8_t* buf, size_t len) {
+    App* app = ctx;
+    return produce(app, GenModeTrng, buf, len, now_ms());
+}
+
+/* Line reader over a file, for word lists */
+typedef struct {
+    File* file;
+    uint8_t buf[256];
+    size_t pos, len;
+} LineReader;
+
+static bool read_line(LineReader* r, char* line, size_t size) {
+    size_t n = 0;
+    bool any = false;
+    for(;;) {
+        if(r->pos >= r->len) {
+            r->len = storage_file_read(r->file, r->buf, sizeof(r->buf));
+            r->pos = 0;
+            if(r->len == 0) break;
+        }
+        const char c = (char)r->buf[r->pos++];
+        any = true;
+        if(c == '\n') break;
+        if(n + 1 < size) line[n++] = c;
+    }
+    line[n] = 0;
+    return any;
+}
+
+static void rewind_reader(LineReader* r) {
+    storage_file_seek(r->file, 0, true);
+    r->pos = r->len = 0;
+}
+
+/* Diceware phrase from the word list. Returns false and sets *err if the
+ * list is missing or too short, false without *err if entropy ran out. */
+static bool make_diceware(
+    PickSource* src,
+    uint32_t words,
+    char* out,
+    size_t size,
+    uint32_t* decibits,
+    bool* err) {
+    Storage* storage = furi_record_open(RECORD_STORAGE);
+    File* file = storage_file_alloc(storage);
+    LineReader r = {.file = file};
+    char line[64], word[WORD_MAX + 1];
+    bool ok = false;
+    *err = true;
+    const char* path = storage_file_exists(storage, WORDLIST_USER) ? WORDLIST_USER : WORDLIST_ASSET;
+    if(storage_file_open(file, path, FSAM_READ, FSOM_OPEN_EXISTING)) {
+        uint32_t count = 0;
+        while(read_line(&r, line, sizeof(line))) {
+            if(diceware_parse_line(line, word, sizeof(word))) count++;
+        }
+        if(count >= 2) {
+            *err = false;
+            *decibits = pick_strength_decibits(count, words);
+            out[0] = 0;
+            ok = true;
+            for(uint32_t w = 0; w < words && ok; w++) {
+                uint32_t idx;
+                ok = pick_uniform(src, count, &idx);
+                rewind_reader(&r);
+                uint32_t i = 0;
+                bool found = false;
+                while(ok && !found && read_line(&r, line, sizeof(line))) {
+                    if(!diceware_parse_line(line, word, sizeof(word))) continue;
+                    if(i++ == idx) found = true;
+                }
+                if(ok && found) {
+                    if(w) strlcat(out, " ", size);
+                    strlcat(out, word, size);
+                }
+                ok = ok && found;
+            }
+        }
+    }
+    storage_file_close(file);
+    storage_file_free(file);
+    furi_record_close(RECORD_STORAGE);
+    ue_memzero(line, sizeof(line));
+    ue_memzero(word, sizeof(word));
+    ue_memzero(r.buf, sizeof(r.buf));
+    if(!ok) ue_memzero(out, size);
+    return ok;
+}
+
+static RunState make_screen_output(App* app, OutChoice out, const Settings* set) {
+    char res[sizeof(app->stats.result)];
+    uint32_t decibits = 0;
+    uint32_t v = 0;
+    bool ok = false;
+    bool list_err = false;
+    PickSource src;
+    pick_source_init(&src, pick_fill, app);
+    switch(out) {
+    case OutKey:
+        ok = pick_key(&src, (KeyFormat)set->key_fmt, res, sizeof(res));
+        decibits = set->key_fmt == KeyHex128 ? 1280u : 2560u;
+        break;
+    case OutPassword: {
+        const uint32_t len = password_lengths[set->pw_len];
+        ok = pick_password(&src, len, res, sizeof(res));
+        decibits = pick_strength_decibits(PASSWORD_ALPHABET_SIZE, len);
+        break;
+    }
+    case OutDiceware:
+        ok = make_diceware(
+            &src, diceware_word_counts[set->dw_words], res, sizeof(res), &decibits, &list_err);
+        break;
+    case OutDice:
+        ok = pick_uniform(&src, dice_sides[set->die], &v);
+        if(ok) snprintf(res, sizeof(res), "%lu", (unsigned long)(v + 1u));
+        decibits = pick_strength_decibits(dice_sides[set->die], 1);
+        break;
+    case OutYesNo:
+        ok = pick_uniform(&src, 2, &v);
+        if(ok) snprintf(res, sizeof(res), "%s", v ? "YES" : "NO");
+        decibits = 10;
+        break;
+    default:
+        break;
+    }
+    pick_source_wipe(&src);
+    v = 0;
+
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    ue_memzero(app->stats.result, sizeof(app->stats.result));
+    if(ok) {
+        strlcpy(app->stats.result, res, sizeof(app->stats.result));
+        app->stats.result_decibits = decibits;
+    } else if(list_err) {
+        strlcpy(app->stats.result, RESULT_ERR_NO_LIST, sizeof(app->stats.result));
+    }
+    furi_mutex_release(app->mutex);
+    ue_memzero(res, sizeof(res));
+    if(ok) return RunResult;
+    return list_err ? RunError : RunNoEntropy;
+}
+
+static void wipe_result(App* app) {
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    ue_memzero(app->stats.result, sizeof(app->stats.result));
+    app->stats.result_decibits = 0;
     furi_mutex_release(app->mutex);
 }
 
@@ -283,6 +451,7 @@ static int32_t worker_thread(void* context) {
             active = false;
             dumping = false;
             sources_tap_stop(&app->sources);
+            wipe_result(app);
             if(run != RunDone && run != RunError) run = RunIdle;
         }
 
@@ -298,7 +467,13 @@ static int32_t worker_thread(void* context) {
             furi_mutex_release(app->mutex);
             out_bytes = 0;
             dumping = out == OutRaw;
-            if(out == OutUsb) {
+            if(out_choice_screen(out)) {
+                furi_mutex_acquire(app->mutex, FuriWaitForever);
+                const Settings set = app->settings;
+                furi_mutex_release(app->mutex);
+                run = make_screen_output(app, out, &set);
+                out_target = 0;
+            } else if(out == OutUsb) {
                 usb = usb_out_alloc(&notify);
                 out_target = 0;
                 active = true;
@@ -460,8 +635,19 @@ static bool handle_input(App* app, const InputEvent* in) {
     furi_mutex_acquire(app->mutex, FuriWaitForever);
     const RunState run = app->stats.run;
     furi_mutex_release(app->mutex);
-    const bool running = run != RunIdle && run != RunDone && run != RunError;
+    const bool running = run != RunIdle && run != RunDone && run != RunError && run != RunResult;
     const FuriThreadId worker = furi_thread_get_id(app->worker);
+
+    /* A screen output is shown: OK draws a new one, Back closes and wipes it */
+    if(run == RunResult) {
+        if(in->type != InputTypeShort) return true;
+        if(in->key == InputKeyOk) {
+            furi_thread_flags_set(worker, WkStartOutput);
+        } else if(in->key == InputKeyBack) {
+            furi_thread_flags_set(worker, WkStopOutput);
+        }
+        return true;
+    }
 
     switch(in->key) {
     case InputKeyOk:
@@ -505,6 +691,19 @@ static bool handle_input(App* app, const InputEvent* in) {
             if(set->out == OutRaw) {
                 set->dump_src =
                     (uint8_t)((set->dump_src + (right ? 1u : SrcCount - 1u)) % SrcCount);
+            } else if(set->out == OutKey) {
+                set->key_fmt =
+                    (uint8_t)((set->key_fmt + (right ? 1u : KeyFormatCount - 1u)) % KeyFormatCount);
+            } else if(set->out == OutPassword) {
+                set->pw_len =
+                    (uint8_t)((set->pw_len + (right ? 1u : PASSWORD_LENGTHS - 1u)) % PASSWORD_LENGTHS);
+            } else if(set->out == OutDiceware) {
+                set->dw_words =
+                    (uint8_t)((set->dw_words + (right ? 1u : DICEWARE_COUNTS - 1u)) % DICEWARE_COUNTS);
+            } else if(set->out == OutDice) {
+                set->die = (uint8_t)((set->die + (right ? 1u : DICE_COUNT - 1u)) % DICE_COUNT);
+            } else if(set->out == OutYesNo) {
+                /* nothing to set */
             } else {
                 set->mode = set->mode == GenModeTrng ? GenModeDrbg : GenModeTrng;
             }
