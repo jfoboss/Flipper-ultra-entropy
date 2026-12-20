@@ -3,15 +3,18 @@ CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-o
 
 CORE_SRC = core/sha256.c core/hmac_drbg.c core/health.c core/pool.c core/generator.c core/selftest.c
 CORE_HDR = $(CORE_SRC:.c=.h)
+# Firmware-free parts of sources/: bookkeeping, raw tap, TIM2 scheduler
+PORT_SRC = $(CORE_SRC) sources/sources.c
+PORT_HDR = $(CORE_HDR) sources/sources.h
 
 .PHONY: test fap clean screens
 
 test: build/test_core
 	./build/test_core
 
-build/test_core: tests/test_core.c tests/drbg_vectors.h $(CORE_SRC) $(CORE_HDR)
+build/test_core: tests/test_core.c tests/drbg_vectors.h $(PORT_SRC) $(PORT_HDR)
 	mkdir -p build
-	$(CC) $(CFLAGS) -o $@ tests/test_core.c $(CORE_SRC)
+	$(CC) $(CFLAGS) -o $@ tests/test_core.c $(PORT_SRC)
 
 fap:
 	ufbt
@@ -32,7 +35,7 @@ $(U8G2)/u8g2.h:
 screens: $(U8G2)/u8g2.h
 	mkdir -p build/screens
 	$(CC) -std=gnu11 -O1 -Wall -Wextra -Werror -Itests/emu/include -isystem $(U8G2) \
-		-o build/emu_screens tests/emu/emu_main.c tests/emu/emu_canvas.c app/ui.c $(CORE_SRC) \
+		-o build/emu_screens tests/emu/emu_main.c tests/emu/emu_canvas.c app/ui.c $(PORT_SRC) \
 		$(filter-out %glue.c,$(wildcard $(U8G2)/*.c)) -lm -no-pie -Wl,--unresolved-symbols=ignore-all
 	./build/emu_screens build/screens
 	python3 tests/emu/render.py build/screens 4

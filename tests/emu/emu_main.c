@@ -40,8 +40,12 @@ static UiModel base(void) {
     m.selftest = SelftestOk;
     m.settings.out = OutUsb;
     m.settings.mode = GenModeTrng;
-    m.stats.src_state[SrcRng] = GuardOk;
-    m.stats.src_state[SrcJitter] = GuardOk;
+    m.settings.radio = Radio433;
+    m.settings.dump_src = SrcSubGhz;
+    for(int i = 0; i < SrcCount; i++) {
+        m.stats.src_state[i] = GuardOk;
+        m.stats.src_active[i] = i != SrcIr;
+    }
     m.stats.pool_credit_mbits = 256000;
     m.stats.run = RunIdle;
     m.credit_rate = 1920000;
@@ -90,6 +94,7 @@ int main(int argc, char** argv) {
     m = base();
     m.stats.src_state[SrcRng] = GuardFailed;
     m.stats.src_state[SrcJitter] = GuardDisabled;
+    m.stats.src_state[SrcAdc] = GuardStartup;
     m.stats.run = RunNoEntropy;
     m.stats.pool_credit_mbits = 0;
     m.credit_rate = 0;
@@ -99,6 +104,51 @@ int main(int argc, char** argv) {
     m.selftest = SelftestFailDrbg;
     shot(&m, "08_selftest_failed");
 
-    printf("8 screens\n");
+    m = base();
+    m.settings.out = OutRaw;
+    m.settings.dump_src = SrcSubGhz;
+    m.row = RowMode;
+    shot(&m, "09_raw_dump_idle");
+
+    m = base();
+    m.settings.out = OutRaw;
+    m.stats.out = OutRaw;
+    m.settings.dump_src = SrcRssi;
+    m.stats.dump_src = SrcRssi;
+    m.stats.run = RunActive;
+    m.stats.out_target = 1000000u;
+    m.stats.out_bytes = 270000u;
+    m.out_rate = 980;
+    shot(&m, "10_raw_dump_running");
+
+    m = base();
+    m.settings.ir = 1;
+    m.row = RowIr;
+    m.stats.src_active[SrcSubGhz] = false;
+    m.stats.src_active[SrcIr] = true;
+    m.stats.src_state[SrcIr] = GuardStartup;
+    m.stats.run = RunActive;
+    m.stats.out_bytes = 5u * 1024u * 1024u;
+    m.out_rate = 160000;
+    shot(&m, "11_ir_mode_running");
+
+    m = base();
+    m.settings.radio = RadioOff;
+    m.row = RowRadio;
+    m.stats.src_active[SrcSubGhz] = false;
+    m.stats.src_active[SrcRssi] = false;
+    shot(&m, "12_radio_off");
+
+    m = base();
+    m.settings.out = OutRaw;
+    m.settings.dump_src = SrcIr;
+    m.stats.out = OutRaw;
+    m.stats.dump_src = SrcIr;
+    m.stats.run = RunActive;
+    m.stats.out_target = 1000000u;
+    m.row = RowIr;
+    shot(&m, "13_raw_dump_ir_off");
+
+    printf("13 screens\n");
     return 0;
 }

@@ -48,8 +48,8 @@ bool usb_out_send(UsbOut* usb, const uint8_t* data, size_t len);
 
 typedef struct SdOut SdOut;
 
-/* Creates /ext/apps_data/ultra_entropy/random_YYYYMMDD_HHMMSS.bin.
+/* Creates /ext/apps_data/ultra_entropy/<prefix>_YYYYMMDD_HHMMSS.bin.
  * The file name (without directory) is copied to name_out. NULL on error. */
-SdOut* sd_out_open(char* name_out, size_t name_len);
+SdOut* sd_out_open(const char* prefix, char* name_out, size_t name_len);
 bool sd_out_write(SdOut* sd, const uint8_t* data, size_t len);
 void sd_out_close(SdOut* sd);

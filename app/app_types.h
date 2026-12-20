@@ -22,14 +22,26 @@ typedef enum {
     OutSd1M,
     OutSd16M,
     OutSd128M,
+    OutRaw, /* raw samples of one source to the SD card */
     OutCount,
 } OutChoice;
 
+/* Settings rows on the main screen */
+typedef enum {
+    RowOut = 0,
+    RowMode, /* "Source" when Out is a raw dump */
+    RowRadio,
+    RowIr,
+    RowCount,
+} SettingsRow;
 
 typedef struct {
     uint16_t magic;
     uint8_t out;
     uint8_t mode; /* GenMode */
+    uint8_t radio; /* RadioFreq */
+    uint8_t ir; /* IR manual mode on/off */
+    uint8_t dump_src; /* SourceId for OutRaw */
 } Settings;
 
 
@@ -45,6 +57,8 @@ typedef enum {
 
 typedef struct {
     GuardState src_state[SrcCount];
+    bool src_active[SrcCount];
+    uint32_t src_drops[SrcCount];
     uint64_t src_samples[SrcCount];
     uint64_t src_credit_mbits[SrcCount];
     uint32_t pool_credit_mbits;
@@ -54,7 +68,8 @@ typedef struct {
     RunState run;
     OutChoice out;
     GenMode mode;
-    uint64_t out_bytes;
+    SourceId dump_src;
+    uint64_t out_bytes; /* bytes, or dump symbols for OutRaw */
     uint64_t out_target;
     char file_name[40];
 } Stats;
@@ -62,6 +77,8 @@ typedef struct {
 /* SD file size for an output choice, 0 for USB */
 uint32_t out_choice_sd_mb(OutChoice out);
 const char* out_choice_name(OutChoice out);
+/* Can this settings row change while output runs? */
+bool settings_row_live(SettingsRow row);
 
 /* Everything the screen shows, copied under the app mutex. */
 typedef struct {
@@ -69,7 +86,7 @@ typedef struct {
     Stats stats;
     Settings settings;
     uint8_t row; /* focused settings row */
-    uint32_t out_rate; /* bytes/s */
+    uint32_t out_rate; /* bytes/s (symbols/s for a raw dump) */
     uint32_t credit_rate; /* credited bits/s */
 } UiModel;
 

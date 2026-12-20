@@ -6,8 +6,10 @@
 #include <gui/canvas.h>
 #include <stdio.h>
 
-static const char* const out_names[OutCount] = {"USB stream", "SD 1 MB", "SD 16 MB", "SD 128 MB"};
-static const uint32_t out_sd_mb[OutCount] = {0, 1, 16, 128};
+static const char* const out_names[OutCount] =
+    {"USB stream", "SD 1 MB", "SD 16 MB", "SD 128 MB", "Raw dump"};
+static const uint32_t out_sd_mb[OutCount] = {0, 1, 16, 128, 0};
+static const char* const src_names[SrcCount] = {"RNG", "Jitter", "Sub-GHz", "RSSI", "ADC", "IR"};
 
 uint32_t out_choice_sd_mb(OutChoice out) {
     return out < OutCount ? out_sd_mb[out] : 0;
@@ -15,6 +17,10 @@ uint32_t out_choice_sd_mb(OutChoice out) {
 
 const char* out_choice_name(OutChoice out) {
     return out < OutCount ? out_names[out] : "?";
+}
+
+bool settings_row_live(SettingsRow row) {
+    return row == RowRadio || row == RowIr;
 }
 
 static void fmt_bytes(char* buf, size_t len, uint64_t b) {
@@ -66,6 +72,52 @@ static const char* run_text(RunState run) {
     return "";
 }
 
+/* Source state in the 3x2 grid: "--" when its hardware is not running */
+static const char* src_state_text(const Stats* st, SourceId id) {
+    if(!st->src_active[id]) return "--";
+    switch(st->src_state[id]) {
+    case GuardStartup:
+        return "...";
+    case GuardOk:
+        return "ok";
+    case GuardFailed:
+        return "err";
+    case GuardDisabled:
+        return "off";
+    }
+    return "?";
+}
+
+static void row_text(const Settings* set, SettingsRow row, const char** label, const char** value) {
+    switch(row) {
+    case RowOut:
+        *label = "Out";
+        *value = out_choice_name((OutChoice)set->out);
+        break;
+    case RowMode:
+        if(set->out == OutRaw) {
+            *label = "Source";
+            *value = set->dump_src < SrcCount ? src_names[set->dump_src] : "?";
+        } else {
+            *label = "Mode";
+            *value = set->mode == GenModeTrng ? "TRNG" : "DRBG";
+        }
+        break;
+    case RowRadio:
+        *label = "Radio";
+        *value = radio_freq_name((RadioFreq)set->radio);
+        break;
+    case RowIr:
+        *label = "IR mode";
+        *value = set->ir ? "On" : "Off";
+        break;
+    default:
+        *label = "";
+        *value = "";
+        break;
+    }
+}
+
 void ui_draw(Canvas* canvas, const UiModel* m) {
     canvas_clear(canvas);
     if(m->selftest != SelftestOk) {
@@ -73,13 +125,9 @@ void ui_draw(Canvas* canvas, const UiModel* m) {
         return;
     }
 
-    const Stats st = m->stats;
-    const Settings set = m->settings;
-    const uint8_t row = m->row;
-    const uint32_t out_rate = m->out_rate;
-    const uint32_t credit_rate = m->credit_rate;
-
-    const bool running = st.run != RunIdle && st.run != RunDone && st.run != RunError;
+    const Stats* st = &m->stats;
+    const Settings* set = &m->settings;
+    const bool running = st->run != RunIdle && st->run != RunDone && st->run != RunError;
     char line[64], a[24], b[24];
 
     canvas_set_font(canvas, FontPrimary);
@@ -88,54 +136,70 @@ void ui_draw(Canvas* canvas, const UiModel* m) {
     canvas_draw_str_aligned(canvas, 127, 8, AlignRight, AlignBottom, running ? "RUN" : "IDLE");
     canvas_draw_line(canvas, 0, 10, 127, 10);
 
-    /* Sources */
-    fmt_rate(a, sizeof(a), credit_rate, "b");
-    snprintf(line, sizeof(line), "RNG     %s", guard_state_name(st.src_state[SrcRng]));
-    canvas_draw_str(canvas, 0, 18, line);
-    canvas_draw_str_aligned(canvas, 127, 18, AlignRight, AlignBottom, a);
-    snprintf(line, sizeof(line), "JITTER  %s", guard_state_name(st.src_state[SrcJitter]));
-    canvas_draw_str(canvas, 0, 26, line);
-    canvas_draw_str_aligned(canvas, 127, 26, AlignRight, AlignBottom, "mix");
+    /* Sources: 3 columns x 2 rows */
+    for(int i = 0; i < SrcCount; i++) {
+        const int x = (i % 3) * 43;
+        const int y = 18 + (i / 3) * 8;
+        canvas_draw_str(canvas, x, y, source_short_name((SourceId)i));
+        canvas_draw_str(canvas, x + 21, y, src_state_text(st, (SourceId)i));
+    }
 
-    /* Pool */
+    /* Pool and credit rate */
     snprintf(
         line,
         sizeof(line),
         "Pool %lu/%lub",
-        (unsigned long)(st.pool_credit_mbits / 1000u),
+        (unsigned long)(st->pool_credit_mbits / 1000u),
         (unsigned long)(POOL_BLOCK_MBITS / 1000u));
     canvas_draw_str(canvas, 0, 34, line);
-    if(set.mode == GenModeDrbg) {
-        canvas_draw_str_aligned(
-            canvas, 127, 34, AlignRight, AlignBottom, st.drbg_seeded ? "seeded" : "unseeded");
+    if(set->mode == GenModeDrbg && set->out != OutRaw && !st->drbg_seeded) {
+        canvas_draw_str_aligned(canvas, 127, 34, AlignRight, AlignBottom, "unseeded");
+    } else {
+        fmt_rate(a, sizeof(a), m->credit_rate, "b");
+        canvas_draw_str_aligned(canvas, 127, 34, AlignRight, AlignBottom, a);
     }
 
-    /* Settings rows: boxes at y 36..44 and 45..53 */
-    const char* rows[2][2] = {
-        {"Out", out_choice_name((OutChoice)set.out)},
-        {"Mode", set.mode == GenModeTrng ? "TRNG" : "DRBG"},
-    };
+    /* Settings: two of RowCount rows visible, boxes at y 35..43 and 44..52 */
+    uint8_t top = m->row > 0 ? (uint8_t)(m->row - 1u) : 0u;
+    if(top > RowCount - 2u) top = RowCount - 2u;
     for(uint8_t i = 0; i < 2; i++) {
+        const SettingsRow row = (SettingsRow)(top + i);
         const int y = 43 + 9 * i;
-        if(i == row && !running) {
-            canvas_draw_box(canvas, 0, y - 8, 128, 9);
+        const char* label;
+        const char* value;
+        row_text(set, row, &label, &value);
+        if(row == m->row) {
+            canvas_draw_box(canvas, 0, y - 8, 125, 9);
             canvas_set_color(canvas, ColorWhite);
         }
-        canvas_draw_str(canvas, 2, y, rows[i][0]);
-        snprintf(line, sizeof(line), running ? "%s" : "< %s >", rows[i][1]);
-        canvas_draw_str_aligned(canvas, 126, y, AlignRight, AlignBottom, line);
+        canvas_draw_str(canvas, 2, y, label);
+        const bool editable = !running || settings_row_live(row);
+        snprintf(line, sizeof(line), editable ? "< %s >" : "%s", value);
+        canvas_draw_str_aligned(canvas, 123, y, AlignRight, AlignBottom, line);
         canvas_set_color(canvas, ColorBlack);
     }
+    /* Scroll position */
+    canvas_draw_line(canvas, 127, 35, 127, 52);
+    canvas_draw_box(canvas, 126, 35 + top * 18 / RowCount, 2, 18 * 2 / RowCount);
 
     /* Status */
-    const char* text = run_text(st.run);
+    const char* text = run_text(st->run);
     if(text) {
         canvas_draw_str(canvas, 0, 62, text);
+    } else if(st->out == OutRaw && !st->src_active[st->dump_src]) {
+        canvas_draw_str(canvas, 0, 62, st->dump_src == SrcIr ? "Raw: turn IR mode on" :
+                                                               "Raw: turn the radio on");
+    } else if(st->out == OutRaw) {
+        unsigned pct = st->out_target ? (unsigned)(st->out_bytes * 100u / st->out_target) : 0;
+        fmt_rate(b, sizeof(b), m->out_rate, "");
+        snprintf(
+            line, sizeof(line), "Raw %s %u%% %s", source_short_name(st->dump_src), pct, b);
+        canvas_draw_str(canvas, 0, 62, line);
     } else {
-        fmt_bytes(a, sizeof(a), st.out_bytes);
-        fmt_rate(b, sizeof(b), out_rate, "B");
-        if(st.out_target) {
-            unsigned pct = (unsigned)(st.out_bytes * 100u / st.out_target);
+        fmt_bytes(a, sizeof(a), st->out_bytes);
+        fmt_rate(b, sizeof(b), m->out_rate, "B");
+        if(st->out_target) {
+            unsigned pct = (unsigned)(st->out_bytes * 100u / st->out_target);
             snprintf(line, sizeof(line), "SD %u%% %s", pct, b);
         } else {
             snprintf(line, sizeof(line), "USB %s %s", a, b);
