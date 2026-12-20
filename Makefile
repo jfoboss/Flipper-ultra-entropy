@@ -1,7 +1,7 @@
 CC ?= cc
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
 
-CORE_SRC = core/sha256.c core/hmac_drbg.c core/health.c core/pool.c core/generator.c core/selftest.c core/esp_proto.c core/oracle_core.c core/picks.c
+CORE_SRC = core/sha256.c core/hmac_drbg.c core/health.c core/pool.c core/generator.c core/selftest.c core/esp_proto.c core/oracle_core.c core/picks.c core/kpim.c
 CORE_HDR = $(CORE_SRC:.c=.h)
 # Firmware-free parts of sources/: bookkeeping, raw tap, TIM2 scheduler,
 # Geiger timestamps and board detection, Wi-Fi board link

@@ -1,3 +1,6 @@
+v0.6:
+CryptoPro CSP external gamma. New output: CryptoPro gamma writes a gamma set for CryptoPro's "Source data" RNG (cpsd) to apps_data/ultra_entropy/gamma_<set>/: kpim with the set number, db1/kis_1 and db2/kis_1 with 36-byte records (32 TRNG bytes and their CRC-32), the same format as CryptoPro's genkpim, for 10 to 1000 keys. An unfinished set is removed. host/kpim_check.py checks a set and prints the install commands. Not a certified RNG: for test benches and labs.
+
 v0.5:
 Fifth milestone (M5): results on the screen. New outputs: Key (256-bit hex, 128-bit hex, 256-bit Base32 or Base64), Password (12 to 32 printable ASCII characters), Diceware (4 to 8 words from the EFF large word list, or your own list at apps_data/ultra_entropy/wordlist.txt), Dice (D2 to D100) and Yes / No. Press OK for a new result, Back to clear it from the screen and memory. All picks use TRNG blocks from the pool and rejection sampling from Atomic Oracle, so no value is favoured; the screen shows how many bits of entropy the result holds. Prepared for the Flipper Apps Catalog.
 

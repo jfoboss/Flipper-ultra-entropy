@@ -95,5 +95,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Syntax check and help
         run: |
-          python3 -m py_compile host/ue_reader.py tests/gen_drbg_vectors.py
+          python3 -m py_compile host/ue_reader.py host/kpim_check.py tests/gen_drbg_vectors.py tests/test_kpim_check.py
           python3 host/ue_reader.py --help
+          python3 host/kpim_check.py --help
+      - name: CryptoPro gamma checker
+        run: python3 tests/test_kpim_check.py
