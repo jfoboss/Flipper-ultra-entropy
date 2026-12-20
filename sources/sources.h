@@ -1,8 +1,19 @@
 /*
- * Entropy sources available on every Flipper (milestone M1):
- *   S1 SrcRng    — the STM32WB55 hardware RNG, credited
- *   S5 SrcJitter — CPU cycle counter (DWT) at asynchronous events, mixed
- *                  without credit
+ * Entropy sources of a bare Flipper.
+ *
+ *   S1 SrcRng    — STM32WB55 hardware RNG, credited
+ *   S5 SrcJitter — CPU cycle counter (DWT) at asynchronous events
+ *   S2 SrcSubGhz — CC1101 demodulator edges on band noise (TIM2)
+ *   S3 SrcRssi   — CC1101 RSSI readings
+ *   S4 SrcAdc    — ADC noise on the internal reference channel
+ *   S6 SrcIr     — IR receiver timings, manual mode (TIM2)
+ *
+ * Only S1 is credited. The others are mixed in with zero credit: they are
+ * insurance in case S1 is broken or backdoored, and their raw samples can
+ * be dumped to the SD card for an ea_non_iid estimate.
+ *
+ * This header and sources.c have no firmware dependencies (host tests use
+ * them). Hardware access lives in src_*.c and sources_hw.c.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -12,11 +23,16 @@
 #include "../core/pool.h"
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef enum {
     SrcRng = 0,
     SrcJitter = 1,
+    SrcSubGhz = 2,
+    SrcRssi = 3,
+    SrcAdc = 4,
+    SrcIr = 5,
     SrcCount,
 } SourceId;
 
@@ -26,22 +42,103 @@ typedef enum {
 #define SRC_RNG_H_MBITS      16000u
 #define SRC_RNG_CREDIT_MBITS 16000u
 
-/* S5: never credited. The nominal H only sets health test cutoffs so that
- * a stuck counter is noticed. */
-#define SRC_JITTER_H_MBITS   500u
-#define SRC_JITTER_FLUSH_MS  1000u
+/* Uncredited sources. The nominal H only sets the health test cutoffs so
+ * that a stuck source is noticed; it is not an entropy claim. RSSI repeats
+ * a lot between neighbouring readings, so its nominal H is lower. */
+#define SRC_JITTER_H_MBITS 500u
+#define SRC_SUBGHZ_H_MBITS 500u
+#define SRC_RSSI_H_MBITS   125u
+#define SRC_ADC_H_MBITS    500u
+#define SRC_IR_H_MBITS     500u
+
+/* Uncredited accumulators are flushed into the pool this often. */
+#define SRC_MIX_FLUSH_MS 1000u
+
+/* ---- Radio band and the TIM2 scheduler -------------------------------------- */
+
+typedef enum {
+    RadioOff = 0,
+    Radio315,
+    Radio433,
+    Radio868,
+    RadioCount,
+} RadioFreq;
+
+uint32_t radio_freq_hz(RadioFreq f);
+const char* radio_freq_name(RadioFreq f);
+
+/* TIM2 is the capture timer of both Sub-GHz async RX (S2) and the IR
+ * receiver (S6), and the firmware crashes if it is enabled twice. Only one
+ * of them owns it at a time: IR manual mode pauses S2 (RSSI keeps going). */
+typedef enum {
+    Tim2Free = 0,
+    Tim2SubGhz,
+    Tim2Ir,
+} Tim2Owner;
+
+Tim2Owner tim2_owner_for(RadioFreq f, bool ir_on);
+
+/* ---- Raw dump ---------------------------------------------------------------- */
+
+/* Samples per dump: the minimum ea_non_iid needs for a full estimate. */
+#define RAW_DUMP_SYMBOLS 1000000u
+#define RAW_TAP_SIZE     4096u
+#define RAW_TAP_OFF      (-1)
+
+/* ---- State ------------------------------------------------------------------- */
 
 typedef struct {
     SourceGuard guard[SrcCount];
+    bool active[SrcCount]; /* hardware running and delivering samples */
     uint64_t samples[SrcCount];
+    uint32_t drops[SrcCount]; /* samples lost in interrupt buffers */
     uint32_t jitter_last_cyc;
-    uint32_t jitter_last_flush_ms;
+    uint32_t mix_last_flush_ms;
+
+    /* Raw tap: copies of one source's samples, taken before health tests,
+     * for a dump. The worker empties it into a file. */
+    int8_t tap_src; /* SourceId or RAW_TAP_OFF */
+    uint32_t tap_len;
+    uint32_t tap_lost;
+    uint8_t tap[RAW_TAP_SIZE];
+
+    void* hw; /* SourcesHw, firmware side */
 } Sources;
+
+const char* source_short_name(SourceId id); /* "RNG", "SUB", ... for the screen */
+const char* source_file_name(SourceId id); /* "rng", "subghz", ... for dump files */
 
 void sources_init(Sources* s, uint32_t now_ms);
 
+/* Mark a source as running or stopped. Starting restarts its health tests;
+ * stopping flushes what it has mixed so far. */
+void sources_set_active(Sources* s, Pool* pool, SourceId id, bool active, uint32_t now_ms);
+
 /* Retry failed sources, flush uncredited ones into the pool. */
 void sources_poll(Sources* s, Pool* pool, uint32_t now_ms);
+
+/* One raw sample of a source: tap it, run the health tests on `health`
+ * (the low byte of the sample for every source but S1, the whole word for
+ * S1), then mix `data` into the source's accumulator with the guard's
+ * credit. Returns false if the source is not accepting samples right now
+ * (failed, disabled, or failed on this one).
+ *
+ * The dump symbol is the low byte of `health`, or the 4 bytes of `data`
+ * for S1, whose samples are 32-bit words. */
+bool source_feed(
+    Sources* s,
+    Pool* pool,
+    SourceId id,
+    uint32_t health,
+    const void* data,
+    size_t len,
+    uint32_t now_ms);
+
+/* Raw tap control */
+void sources_tap_start(Sources* s, SourceId id);
+void sources_tap_stop(Sources* s);
+
+/* ---- Hardware (firmware side) ------------------------------------------------- */
 
 /* S1: read `words` 32-bit words into the pool. Returns false if the
  * source is not accepting samples right now (failed or disabled). */
@@ -50,3 +147,12 @@ bool src_rng_harvest(Sources* s, Pool* pool, uint32_t words, uint32_t now_ms);
 /* S5: call on every asynchronous event (USB transfer done, SD write done,
  * thread wake-up). */
 void src_jitter_event(Sources* s, Pool* pool, uint32_t now_ms);
+
+/* Start the ADC and the radio/IR set-up. Call from the worker thread. */
+void sources_hw_start(Sources* s, Pool* pool, RadioFreq f, bool ir_on, uint32_t now_ms);
+/* Apply a new band or IR mode. */
+void sources_hw_config(Sources* s, Pool* pool, RadioFreq f, bool ir_on, uint32_t now_ms);
+/* Release everything; the radio is put to sleep. */
+void sources_hw_stop(Sources* s, Pool* pool, uint32_t now_ms);
+/* Drain interrupt buffers, read RSSI and the ADC when due. */
+void sources_hw_poll(Sources* s, Pool* pool, uint32_t now_ms);

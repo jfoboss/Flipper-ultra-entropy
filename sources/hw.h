@@ -1,0 +1,58 @@
+/* Firmware-side state of the sources. Internal to sources/.
+ * SPDX-License-Identifier: MIT */
+#pragma once
+
+#include "sources.h"
+
+#include <furi.h>
+#include <furi_hal.h>
+#include <lib/subghz/devices/devices.h>
+
+/* Interrupt handlers push 32-bit samples here; the worker drains them. */
+#define HW_ISR_BUFFER_BYTES  8192u
+#define HW_DRAIN_MAX_SAMPLES 512u /* per source per poll */
+
+#define RSSI_PERIOD_MS 1u
+#define ADC_PERIOD_MS  10u
+#define ADC_BATCH      16u
+
+typedef struct {
+    /* What is running now */
+    RadioFreq freq;
+    bool ir_on;
+    Tim2Owner tim2;
+
+    /* S2, S3: CC1101 */
+    const SubGhzDevice* radio;
+    bool radio_on;
+    FuriStreamBuffer* subghz_buf;
+    volatile uint32_t subghz_drops;
+    uint32_t rssi_last_ms;
+
+    /* S6: IR receiver */
+    FuriStreamBuffer* ir_buf;
+    volatile uint32_t ir_drops;
+
+    /* S4: ADC */
+    FuriHalAdcHandle* adc;
+    uint32_t adc_last_ms;
+} SourcesHw;
+
+/* src_subghz.c */
+void subghz_hw_radio_on(SourcesHw* hw, RadioFreq f, bool async);
+void subghz_hw_radio_off(SourcesHw* hw);
+void subghz_hw_poll(Sources* s, SourcesHw* hw, Pool* pool, uint32_t now_ms);
+
+/* src_ir.c */
+void ir_hw_start(SourcesHw* hw);
+void ir_hw_stop(SourcesHw* hw);
+void ir_hw_poll(Sources* s, SourcesHw* hw, Pool* pool, uint32_t now_ms);
+
+/* src_adc.c */
+void adc_hw_start(SourcesHw* hw);
+void adc_hw_stop(SourcesHw* hw);
+void adc_hw_poll(Sources* s, SourcesHw* hw, Pool* pool, uint32_t now_ms);
+
+/* Drain up to HW_DRAIN_MAX_SAMPLES samples of an interrupt buffer into a
+ * source. The health sample is the low byte of each value. */
+void hw_drain(Sources* s, Pool* pool, SourceId id, FuriStreamBuffer* buf, uint32_t now_ms);

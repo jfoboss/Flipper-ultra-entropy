@@ -8,7 +8,7 @@ App(
     stack_size=4 * 1024,
     fap_icon="ultra_entropy.png",
     fap_category="Tools",
-    fap_version="0.1",
+    fap_version="0.2",
     fap_author="jfoboss",
     fap_weburl="https://github.com/jfoboss/flipper-ultra-entropy",
     fap_description="Hardware entropy generator: STM32 RNG and CPU jitter, SP 800-90B health tests, SHA-256 pool, TRNG or HMAC_DRBG output to USB or SD card.",

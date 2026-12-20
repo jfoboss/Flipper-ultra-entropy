@@ -1,10 +1,12 @@
 /*
  * Flipper Ultra Entropy — hardware entropy generator for Flipper Zero.
  *
- * Milestone M1: works on a bare Flipper. Sources: STM32 hardware RNG
- * (credited) and CPU cycle jitter (mixed, uncredited). Pipeline: health
- * tests (SP 800-90B) -> SHA-256 pool -> TRNG blocks or HMAC_DRBG. Outputs:
- * USB CDC stream (second virtual COM port) or a file on the SD card.
+ * Works on a bare Flipper. Sources: STM32 hardware RNG (credited), and
+ * mixed in without credit: CPU cycle jitter, Sub-GHz noise edges and RSSI,
+ * ADC noise, IR timings in manual mode. Pipeline: health tests
+ * (SP 800-90B) -> SHA-256 pool -> TRNG blocks or HMAC_DRBG. Outputs: USB
+ * CDC stream (second virtual COM port), a file on the SD card, or a raw
+ * dump of one source's samples for an ea_non_iid estimate.
  *
  * Threads: the GUI thread draws and handles keys; the worker thread owns
  * the sources, the pool, the generator and the outputs. The GUI reads a
@@ -30,7 +32,7 @@
 #define TAG "UltraEntropy"
 
 #define SETTINGS_PATH  APP_DATA_PATH("settings.bin")
-#define SETTINGS_MAGIC 0x55E1u
+#define SETTINGS_MAGIC 0x55E2u
 
 #define UI_REFRESH_MS      250u
 #define STATS_PUBLISH_MS   100u
@@ -38,6 +40,7 @@
 #define SD_CHUNK           4096u
 #define DRBG_RESEED_BYTES  (64u * 1024u) /* harvest a fresh block this often */
 #define PRIME_WORDS        64u
+#define DUMP_WAIT_MS       2u /* raw dump of a source fed by interrupts */
 
 /* ---- Worker flags ---------------------------------------------------------- */
 
@@ -48,9 +51,11 @@ typedef enum {
     WkUsbTx = (1 << 3),
     WkUsbRx = (1 << 4),
     WkUsbLine = (1 << 5),
+    WkReconfig = (1 << 6), /* radio band or IR mode changed */
 } WorkerFlag;
 
-#define WK_ALL (WkStop | WkStartOutput | WkStopOutput | WkUsbTx | WkUsbRx | WkUsbLine)
+#define WK_ALL \
+    (WkStop | WkStartOutput | WkStopOutput | WkUsbTx | WkUsbRx | WkUsbLine | WkReconfig)
 
 typedef enum {
     EvInput,
@@ -96,11 +101,15 @@ static void settings_load(Settings* s) {
     s->magic = SETTINGS_MAGIC;
     s->out = OutUsb;
     s->mode = GenModeTrng;
+    s->radio = Radio433;
+    s->ir = 0;
+    s->dump_src = SrcSubGhz;
     Storage* storage = furi_record_open(RECORD_STORAGE);
     File* file = storage_file_alloc(storage);
     if(storage_file_open(file, SETTINGS_PATH, FSAM_READ, FSOM_OPEN_EXISTING) &&
        storage_file_read(file, &tmp, sizeof(tmp)) == sizeof(tmp) && tmp.magic == SETTINGS_MAGIC &&
-       tmp.out < OutCount && tmp.mode <= GenModeDrbg) {
+       tmp.out < OutCount && tmp.mode <= GenModeDrbg && tmp.radio < RadioCount && tmp.ir <= 1 &&
+       tmp.dump_src < SrcCount) {
         *s = tmp;
     }
     storage_file_close(file);
@@ -148,6 +157,8 @@ static void publish_stats(App* app, RunState run, uint64_t out_bytes, uint64_t o
     Stats* st = &app->stats;
     for(int i = 0; i < SrcCount; i++) {
         st->src_state[i] = app->sources.guard[i].state;
+        st->src_active[i] = app->sources.active[i];
+        st->src_drops[i] = app->sources.drops[i];
         st->src_samples[i] = app->sources.samples[i];
         st->src_credit_mbits[i] = app->pool.src[i].credited_mbits_total;
     }
@@ -161,12 +172,29 @@ static void publish_stats(App* app, RunState run, uint64_t out_bytes, uint64_t o
     furi_mutex_release(app->mutex);
 }
 
+/* Write the raw tap to the dump file. Returns false on a write error. */
+static bool dump_flush(App* app, SdOut* sd, uint64_t* done, uint64_t target) {
+    Sources* s = &app->sources;
+    uint64_t n = s->tap_len;
+    if(n > target - *done) n = target - *done; /* the rest is past the end */
+    bool ok = n == 0 || sd_out_write(sd, s->tap, (size_t)n);
+    *done += n;
+    s->tap_len = 0;
+    return ok;
+}
+
 static int32_t worker_thread(void* context) {
     App* app = context;
     uint32_t now = now_ms();
     pool_init(&app->pool);
     generator_init(&app->gen, &app->pool);
     sources_init(&app->sources, now);
+
+    furi_mutex_acquire(app->mutex, FuriWaitForever);
+    RadioFreq radio = (RadioFreq)app->settings.radio;
+    bool ir_on = app->settings.ir;
+    furi_mutex_release(app->mutex);
+    sources_hw_start(&app->sources, &app->pool, radio, ir_on, now);
 
     const UsbOutNotify notify = {
         .thread = furi_thread_get_current_id(),
@@ -178,18 +206,25 @@ static int32_t worker_thread(void* context) {
     UsbOut* usb = NULL;
     SdOut* sd = NULL;
     bool active = false;
+    bool dumping = false;
     RunState run = RunIdle;
     OutChoice out = OutUsb;
     GenMode mode = GenModeTrng;
+    SourceId dump_src = SrcSubGhz;
     uint64_t out_bytes = 0, out_target = 0;
     uint32_t last_publish = 0;
 
     for(;;) {
         /* Spin only while there is output work that can make progress. */
         const bool usb_can_send = active && usb && usb_out_host_ready(usb) && !usb_out_busy(usb);
-        const bool sd_working = active && sd;
+        const bool sd_working = active && sd && !dumping;
         const bool starved = run == RunNoEntropy;
-        const uint32_t timeout = ((usb_can_send || sd_working) && !starved) ? 0 : IDLE_WAIT_MS;
+        uint32_t timeout = ((usb_can_send || sd_working) && !starved) ? 0 : IDLE_WAIT_MS;
+        if(active && dumping) {
+            /* S1 and S5 make samples as fast as the loop turns; the others
+             * fill interrupt buffers or are read on a timer. */
+            timeout = (dump_src == SrcRng || dump_src == SrcJitter) ? 0 : DUMP_WAIT_MS;
+        }
         uint32_t flags = furi_thread_flags_wait(WK_ALL, FuriFlagWaitAny, timeout);
         if(flags & FuriFlagError) flags = 0;
         now = now_ms();
@@ -197,12 +232,22 @@ static int32_t worker_thread(void* context) {
         src_jitter_event(&app->sources, &app->pool, now);
         if(flags & WkStop) break;
 
+        if(flags & WkReconfig) {
+            furi_mutex_acquire(app->mutex, FuriWaitForever);
+            radio = (RadioFreq)app->settings.radio;
+            ir_on = app->settings.ir;
+            furi_mutex_release(app->mutex);
+            sources_hw_config(&app->sources, &app->pool, radio, ir_on, now);
+        }
+
         if(flags & WkStopOutput) {
             if(usb) usb_out_free(usb);
             if(sd) sd_out_close(sd);
             usb = NULL;
             sd = NULL;
             active = false;
+            dumping = false;
+            sources_tap_stop(&app->sources);
             if(run != RunDone && run != RunError) run = RunIdle;
         }
 
@@ -210,22 +255,33 @@ static int32_t worker_thread(void* context) {
             furi_mutex_acquire(app->mutex, FuriWaitForever);
             out = (OutChoice)app->settings.out;
             mode = (GenMode)app->settings.mode;
+            dump_src = (SourceId)app->settings.dump_src;
             app->stats.out = out;
             app->stats.mode = mode;
+            app->stats.dump_src = dump_src;
             app->stats.file_name[0] = 0;
             furi_mutex_release(app->mutex);
             out_bytes = 0;
+            dumping = out == OutRaw;
             if(out == OutUsb) {
                 usb = usb_out_alloc(&notify);
                 out_target = 0;
                 active = true;
                 run = RunUsbWaitHost;
             } else {
+                char prefix[24];
                 char name[40];
-                sd = sd_out_open(name, sizeof(name));
-                out_target = (uint64_t)out_choice_sd_mb(out) * 1024u * 1024u;
+                if(dumping) {
+                    snprintf(prefix, sizeof(prefix), "raw_%s", source_file_name(dump_src));
+                    out_target = RAW_DUMP_SYMBOLS;
+                } else {
+                    strlcpy(prefix, "random", sizeof(prefix));
+                    out_target = (uint64_t)out_choice_sd_mb(out) * 1024u * 1024u;
+                }
+                sd = sd_out_open(prefix, name, sizeof(name));
                 active = sd != NULL;
                 run = sd ? RunActive : RunError;
+                if(sd && dumping) sources_tap_start(&app->sources, dump_src);
                 furi_mutex_acquire(app->mutex, FuriWaitForever);
                 strlcpy(app->stats.file_name, sd ? name : "", sizeof(app->stats.file_name));
                 furi_mutex_release(app->mutex);
@@ -238,6 +294,7 @@ static int32_t worker_thread(void* context) {
             if(flags & WkUsbRx) usb_out_drain_rx(usb);
         }
 
+        sources_hw_poll(&app->sources, &app->pool, now);
         sources_poll(&app->sources, &app->pool, now);
 
         if(active && usb) {
@@ -255,6 +312,17 @@ static int32_t worker_thread(void* context) {
                     run = RunNoEntropy;
                 }
                 ue_memzero(pkt, sizeof(pkt));
+            }
+        } else if(active && sd && dumping) {
+            if(dump_src == SrcRng) src_rng_harvest(&app->sources, &app->pool, PRIME_WORDS, now);
+            if(!dump_flush(app, sd, &out_bytes, out_target)) run = RunError;
+            if(out_bytes >= out_target || run == RunError) {
+                sd_out_close(sd);
+                sd = NULL;
+                active = false;
+                dumping = false;
+                sources_tap_stop(&app->sources);
+                if(run != RunError) run = RunDone;
             }
         } else if(active && sd) {
             size_t want = SD_CHUNK;
@@ -276,7 +344,8 @@ static int32_t worker_thread(void* context) {
                 active = false;
                 if(run != RunError) run = RunDone;
             }
-        } else if(!pool_ready(&app->pool)) {
+        }
+        if(!pool_ready(&app->pool) && !(active && (usb || (sd && !dumping)))) {
             /* Idle: keep one block primed so output starts at once. */
             src_rng_harvest(&app->sources, &app->pool, PRIME_WORDS, now);
         }
@@ -289,6 +358,8 @@ static int32_t worker_thread(void* context) {
 
     if(usb) usb_out_free(usb);
     if(sd) sd_out_close(sd);
+    sources_tap_stop(&app->sources);
+    sources_hw_stop(&app->sources, &app->pool, now_ms());
     generator_wipe(&app->gen);
     pool_wipe(&app->pool);
     return 0;
@@ -368,22 +439,47 @@ static bool handle_input(App* app, const InputEvent* in) {
         }
         return false;
     case InputKeyUp:
+        app->row = (uint8_t)((app->row + RowCount - 1u) % RowCount);
+        break;
     case InputKeyDown:
-        if(!running) app->row = (uint8_t)(app->row ^ 1u);
+        app->row = (uint8_t)((app->row + 1u) % RowCount);
         break;
     case InputKeyLeft:
-    case InputKeyRight:
-        if(running) break;
+    case InputKeyRight: {
+        const SettingsRow row = (SettingsRow)app->row;
+        if(running && !settings_row_live(row)) break;
+        const bool right = in->key == InputKeyRight;
+        bool reconfig = false;
         furi_mutex_acquire(app->mutex, FuriWaitForever);
-        if(app->row == 0) {
-            int d = in->key == InputKeyRight ? 1 : OutCount - 1;
-            app->settings.out = (uint8_t)((app->settings.out + d) % OutCount);
-        } else {
-            app->settings.mode = app->settings.mode == GenModeTrng ? GenModeDrbg : GenModeTrng;
+        Settings* set = &app->settings;
+        switch(row) {
+        case RowOut:
+            set->out = (uint8_t)((set->out + (right ? 1u : OutCount - 1u)) % OutCount);
+            break;
+        case RowMode:
+            if(set->out == OutRaw) {
+                set->dump_src =
+                    (uint8_t)((set->dump_src + (right ? 1u : SrcCount - 1u)) % SrcCount);
+            } else {
+                set->mode = set->mode == GenModeTrng ? GenModeDrbg : GenModeTrng;
+            }
+            break;
+        case RowRadio:
+            set->radio = (uint8_t)((set->radio + (right ? 1u : RadioCount - 1u)) % RadioCount);
+            reconfig = true;
+            break;
+        case RowIr:
+            set->ir = !set->ir;
+            reconfig = true;
+            break;
+        default:
+            break;
         }
-        app->stats.run = RunIdle;
+        if(!running) app->stats.run = RunIdle;
         furi_mutex_release(app->mutex);
+        if(reconfig) furi_thread_flags_set(worker, WkReconfig);
         break;
+    }
     default:
         break;
     }

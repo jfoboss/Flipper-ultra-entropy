@@ -1,7 +1,9 @@
 /*
- * Host tests for core/: NIST known-answer vectors, health test cutoffs and
- * behaviour, source guard state machine, pool credit accounting, generator
- * modes, and a statistical smoke test of the whole pipeline.
+ * Host tests for core/ and the firmware-free part of sources/: NIST
+ * known-answer vectors, health test cutoffs and behaviour, source guard
+ * state machine, pool credit accounting, generator modes, source
+ * bookkeeping (raw tap, TIM2 scheduler), and a statistical smoke test of
+ * the whole pipeline.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -11,6 +13,7 @@
 #include "../core/pool.h"
 #include "../core/selftest.h"
 #include "../core/sha256.h"
+#include "../sources/sources.h"
 #include "drbg_vectors.h"
 
 #include <stdio.h>
@@ -264,6 +267,100 @@ static void test_guard(void) {
     CHECK(g.failures == 0);
 }
 
+/* ---- Sources: bookkeeping, raw tap, TIM2 scheduler ---------------------------- */
+
+static void test_sources(void) {
+    /* TIM2: IR manual mode wins, then Sub-GHz if a band is on */
+    CHECK(tim2_owner_for(RadioOff, false) == Tim2Free);
+    CHECK(tim2_owner_for(Radio433, false) == Tim2SubGhz);
+    CHECK(tim2_owner_for(Radio868, true) == Tim2Ir);
+    CHECK(tim2_owner_for(RadioOff, true) == Tim2Ir);
+    CHECK(tim2_owner_for(RadioCount, false) == Tim2Free);
+    CHECK(radio_freq_hz(RadioOff) == 0);
+    CHECK(radio_freq_hz(Radio433) == 433920000u);
+    CHECK(radio_freq_hz(RadioCount) == 0);
+    CHECK(SrcCount <= POOL_MAX_SOURCES);
+    for(int i = 0; i < SrcCount; i++) CHECK(strlen(source_short_name((SourceId)i)) <= 3);
+
+    Pool p;
+    Sources s;
+    uint32_t now = 5000;
+    pool_init(&p);
+    sources_init(&s, now);
+    CHECK(s.active[SrcRng] && s.active[SrcJitter]);
+    CHECK(!s.active[SrcSubGhz] && !s.active[SrcIr]);
+    CHECK(s.tap_src == RAW_TAP_OFF);
+
+    /* Raw tap of a non-S1 source: one byte per sample, the low byte */
+    sources_set_active(&s, &p, SrcSubGhz, true, now);
+    sources_tap_start(&s, SrcSubGhz);
+    for(uint32_t i = 0; i < 100; i++) {
+        uint32_t v = 0x1000u + i * 7u;
+        source_feed(&s, &p, SrcSubGhz, v, &v, sizeof(v), now);
+        uint32_t w = test_rand32(); /* other sources do not reach the tap */
+        source_feed(&s, &p, SrcRng, w, &w, sizeof(w), now);
+    }
+    CHECK(s.tap_len == 100);
+    CHECK(s.tap[0] == 0x00 && s.tap[1] == 0x07 && s.tap[99] == (uint8_t)(99u * 7u));
+    CHECK(s.samples[SrcSubGhz] == 100);
+
+    /* S1 taps whole words, little-endian bytes as they sit in memory */
+    sources_tap_start(&s, SrcRng);
+    uint32_t w = 0x11223344u;
+    source_feed(&s, &p, SrcRng, w, &w, sizeof(w), now);
+    CHECK(s.tap_len == 4);
+    CHECK(memcmp(s.tap, &w, 4) == 0);
+
+    /* A full tap counts lost symbols instead of overflowing */
+    sources_tap_start(&s, SrcAdc);
+    sources_set_active(&s, &p, SrcAdc, true, now);
+    for(uint32_t i = 0; i < RAW_TAP_SIZE + 10; i++) {
+        uint32_t v = test_rand32() & 0xFFFu;
+        source_feed(&s, &p, SrcAdc, v, &v, sizeof(v), now);
+    }
+    CHECK(s.tap_len == RAW_TAP_SIZE);
+    CHECK(s.tap_lost == 10);
+    sources_tap_stop(&s);
+    CHECK(s.tap_src == RAW_TAP_OFF && s.tap_len == 0);
+
+    /* Uncredited sources never add credit, but are flushed on the timer */
+    const uint32_t credit_before = p.main_credit_mbits;
+    for(int i = 0; i < 5000; i++) {
+        uint32_t v = test_rand32();
+        source_feed(&s, &p, SrcSubGhz, v, &v, sizeof(v), now);
+    }
+    CHECK(p.src[SrcSubGhz].dirty);
+    sources_poll(&s, &p, now + SRC_MIX_FLUSH_MS - 1);
+    CHECK(p.src[SrcSubGhz].dirty);
+    sources_poll(&s, &p, now + SRC_MIX_FLUSH_MS);
+    CHECK(!p.src[SrcSubGhz].dirty);
+    CHECK(p.main_credit_mbits == credit_before);
+    CHECK(p.src[SrcSubGhz].credited_mbits_total == 0);
+
+    /* A stuck source fails its health test and stops feeding the pool,
+     * but the raw tap still sees it (a dump is raw) */
+    sources_tap_start(&s, SrcRssi);
+    sources_set_active(&s, &p, SrcRssi, true, now);
+    uint32_t fed = 0;
+    for(int i = 0; i < 1000; i++) {
+        uint32_t v = 0xFFFFFFB0u; /* -40 dBm, never changes */
+        if(source_feed(&s, &p, SrcRssi, v, &v, sizeof(v), now)) fed++;
+    }
+    CHECK(s.guard[SrcRssi].state == GuardFailed);
+    CHECK(fed < 1000);
+    CHECK(s.samples[SrcRssi] == fed);
+    CHECK(s.tap_len == 1000);
+    CHECK(p.src[SrcRssi].drops == 1);
+
+    /* Stopping a source flushes it; starting it again restarts its tests */
+    sources_set_active(&s, &p, SrcRssi, false, now);
+    CHECK(!s.active[SrcRssi]);
+    sources_set_active(&s, &p, SrcRssi, true, now);
+    CHECK(s.guard[SrcRssi].state == GuardStartup);
+    sources_tap_stop(&s);
+    pool_wipe(&p);
+}
+
 /* ---- Pool ------------------------------------------------------------------- */
 
 static void test_pool(void) {
@@ -434,6 +531,7 @@ int main(void) {
     test_health_behaviour();
     test_guard();
     test_pool();
+    test_sources();
     test_generator();
     test_pipeline_stats();
     CHECK(selftest_run() == SelftestOk);

@@ -10,13 +10,14 @@ struct SdOut {
     File* file;
 };
 
-SdOut* sd_out_open(char* name_out, size_t name_len) {
+SdOut* sd_out_open(const char* prefix, char* name_out, size_t name_len) {
     DateTime dt;
     furi_hal_rtc_get_datetime(&dt);
     snprintf(
         name_out,
         name_len,
-        "random_%04u%02u%02u_%02u%02u%02u.bin",
+        "%s_%04u%02u%02u_%02u%02u%02u.bin",
+        prefix,
         dt.year,
         dt.month,
         dt.day,
