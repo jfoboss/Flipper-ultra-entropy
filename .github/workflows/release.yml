@@ -1,0 +1,90 @@
+name: Release
+
+# Runs after a pull request is merged into main, and from the
+# "Run workflow" button in the Actions tab. A release is published when
+# fap_version in application.fam has no tag yet: bump the version and add
+# a changelog entry in the pull request to ship it.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read version
+        id: version
+        run: |
+          version=$(sed -n 's/.*fap_version="\([^"]*\)".*/\1/p' application.fam)
+          if [ -z "$version" ]; then echo "::error::fap_version not found in application.fam"; exit 1; fi
+          tag="v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Version already released
+        if: steps.version.outputs.exists == 'true'
+        run: |
+          msg="${{ steps.version.outputs.tag }} is already released. Bump fap_version in application.fam and add a docs/changelog.md entry to publish a new release."
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "::error::$msg"; exit 1
+          fi
+          echo "::notice::$msg"
+
+      - name: Run tests
+        if: steps.version.outputs.exists == 'false'
+        run: make test
+
+      - uses: actions/setup-python@v5
+        if: steps.version.outputs.exists == 'false'
+        with:
+          python-version: "3.12"
+
+      - name: Build with release SDK
+        if: steps.version.outputs.exists == 'false'
+        run: |
+          pip install --upgrade ufbt
+          ufbt update --channel=release
+          ufbt
+          cp dist/ultra_entropy.fap "ultra_entropy-${{ steps.version.outputs.tag }}.fap"
+
+      - name: Release notes from changelog
+        if: steps.version.outputs.exists == 'false'
+        run: |
+          awk -v v="${{ steps.version.outputs.tag }}:" '
+            $0 == v {found=1; next}
+            found && /^v[0-9]+\.[0-9]+:$/ {exit}
+            found {print}
+          ' docs/changelog.md > notes.md
+          if [ ! -s notes.md ] || ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::No '${{ steps.version.outputs.tag }}:' entry in docs/changelog.md"; exit 1
+          fi
+          printf '\n---\nInstall: copy the .fap to `SD Card/apps/Tools/` with qFlipper. Built with the official release SDK.\n' >> notes.md
+          cat notes.md
+
+      - name: Publish release
+        if: steps.version.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.version.outputs.tag }}" \
+            "ultra_entropy-${{ steps.version.outputs.tag }}.fap" \
+            --target "$GITHUB_SHA" \
+            --title "Ultra Entropy ${{ steps.version.outputs.tag }}" \
+            --notes-file notes.md

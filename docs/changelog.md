@@ -1,0 +1,2 @@
+v0.1:
+First milestone (M1): works on a bare Flipper. Sources: STM32 hardware RNG (credited) and CPU cycle jitter (mixed, uncredited). SP 800-90B health tests with startup test, retry and disable. SHA-256 entropy pool with full-entropy 256-bit blocks, TRNG and HMAC_DRBG modes. Output to USB (second virtual COM port, the CLI keeps working) or to a file on the SD card. Known-answer self-tests at start.

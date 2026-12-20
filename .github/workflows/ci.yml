@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run host tests (ASan + UBSan)
+        run: make test
+
+  build:
+    name: Build (${{ matrix.sdk }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: [release, rc]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install uFBT
+        run: pip install --upgrade ufbt
+      - name: Cache SDK and toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.ufbt
+          key: ufbt-${{ matrix.sdk }}-${{ github.run_id }}
+          restore-keys: ufbt-${{ matrix.sdk }}-
+      - name: Fetch SDK
+        run: ufbt update --channel=${{ matrix.sdk }}
+      - name: Build
+        run: ufbt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ultra_entropy-${{ matrix.sdk }}
+          path: dist/*.fap
+          if-no-files-found: error
+
+  screens:
+    name: Screens
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Render every screen with the firmware's u8g2 and fonts
+        run: |
+          pip install pillow
+          make screens
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screens
+          path: build/screens/*.png
+          if-no-files-found: error
+
+  host-tool:
+    name: Host tool
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check and help
+        run: |
+          python3 -m py_compile host/ue_reader.py tests/gen_drbg_vectors.py
+          python3 host/ue_reader.py --help
